@@ -175,7 +175,9 @@ cd omx-dual-arm
 
 1. **녹화**: `./omx start left`로 켜고 [Recording](https://docs.robotis.com/docs/systems/omx/imitation_learning/data_recording)을 따른다. 데이터셋 변환도 같은 문서에 있다.
 2. **학습**: `./omx stop`으로 끄고 [Training](https://docs.robotis.com/docs/systems/omx/imitation_learning/model_training)의 1번(그래픽 카드 확인), 3번(AI 프로그램 시작), 4번(학습)을 따른다.
-3. **추론**: `./omx start left --no-leader`로 팔로워만 켜고 [Inference](https://docs.robotis.com/docs/systems/omx/imitation_learning/model_inference)의 2번부터 따른다. 팔로워는 시작 자세로 가지 않고 있던 자세에서 힘만 들어간다. 새 모델은 실제 팔보다 먼저 3D Sim Deploy로 확인한다.
+3. **추론**: `configs/dual_arm.example.yaml`을 `configs/dual_arm.yaml`로 복사해 값을 확인하고(한 팔도 이 파일을 쓴다), `./omx start left --no-leader`로 팔로워만 켜고 [Inference](https://docs.robotis.com/docs/systems/omx/imitation_learning/model_inference)의 2번부터 따른다. 팔로워는 시작 자세로 가지 않고 있던 자세에서 힘만 들어간다. 새 모델은 실제 팔보다 먼저 3D Sim Deploy로 확인한다.
+   - 정책은 `/left/policy/joint_trajectory`로 낸다. Cyclo 컨테이너의 정책 명령 관문(`policy_gate.py --set left`)이 관절 범위·스텝당 이동량을 검사해 `/left/leader/joint_trajectory`로 넘긴다. 관절 상태, `sets.yaml`의 카메라 영상, 모터 상태 기록이 끊기면 팔을 멈추고 추론에 STOP을 보낸다. 모터 상태 기록이 없으면(`--no-monitor`, 세트 이름이 `left`·`right`가 아님) 관문은 목표를 보내지 않는다.
+   - 리더로 켜면(`--no-leader` 없이) 관문은 켜지지 않고, `policy_record_relay.py`가 리더 명령을 `/left/policy/joint_trajectory`로 복사해 녹화한다. 리더를 켠 채 추론하면 정책 목표는 팔로워에 닿지 않는다.
 
 ### 두 팔을 한 정책으로 (omx_dual)
 
@@ -242,7 +244,8 @@ poses:
 | 팔로워 관절 상태 | `/left/joint_states` |
 | 팔로워 궤적 액션 | `/left/arm_controller/follow_joint_trajectory` |
 | 리더 관절 상태 | `/left/leader/joint_states` |
-| 리더가 팔로워에 보내는 궤적 | `/left/leader/joint_trajectory` |
+| 리더가 팔로워에 보내는 궤적 (리더 없이 켜면 정책 명령 관문이 보냄) | `/left/leader/joint_trajectory` |
+| 행동: 녹화 때 리더 명령(복사), 추론 때 정책 목표 (`omx_left`의 action) | `/left/policy/joint_trajectory` |
 | 충돌 방지를 거친 궤적(충돌 방지가 켜졌을 때 팔로워 입력) | `/left/arm_controller/joint_trajectory` |
 | 카메라 영상 (`sets.yaml`의 `cameras:` 이름) | `/top/image_raw/compressed`, `/wrist/image_raw/compressed` |
 | 팔로워 TF 프레임 접두어 | `left_` |

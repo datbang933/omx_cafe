@@ -64,7 +64,7 @@ learning/.venv/bin/python learning/train.py pi05 --dataset <저장소 밖 폴더
 - `offline_eval.py`: 데이터셋 `meta/info.json`으로 가린다(`train.py`와 같은 규칙, `--set`, `--sets-file`). 모델 행동 차원이 데이터셋과 다르면 멈춘다. 결과의 관절 이름은 `<세트>_joint1` … 이다.
 - `ui/server.py` 데이터셋 목록, `scripts/model_archive.py`(과제 `ICE`)도 한 팔 데이터셋을 받는다. 한 팔의 카메라 순서는 따지지 않고 `sets.yaml`의 카메라와 같은 이름인지만 본다.
 - 정책 명령 관문 `scripts/policy_gate.py`의 `PolicyGate(arms=(<세트>,), cameras=<sets.yaml 카메라>)`가 6차원 행동을 검사한다(범위 밖 `reject`/`clamp`, 이동량 상한, 시간 초과, 정지). `submit_vector`는 길이가 틀린 행동을 거부한다.
-  - **실제 실행 경로에는 아직 끼우지 않았다.** 한 팔 Cyclo 설정(`scripts/config_tool.py cyclo_config`)은 정책 행동을 바로 `/<세트>/leader/joint_trajectory`로 보낸다. 그 사이에 관문을 두려면 정책이 낼 새 토픽 이름이 필요하다. `docs/interfaces.md`에서 정한 뒤 `GateNode`와 `./omx`(지금은 두 세트일 때만 관문을 켬)를 고친다.
+  - 실행 경로(P1c): 한 팔 Cyclo 설정의 행동 토픽은 `/<세트>/policy/joint_trajectory`다. `./omx start <세트> --no-leader`가 Cyclo 컨테이너에서 `policy_gate.py --set <세트>`를 켜고, 관문이 검사한 목표만 `/<세트>/leader/joint_trajectory`로 간다. 리더를 켜면 관문 대신 `policy_record_relay.py`가 리더 명령을 그 토픽으로 복사해 녹화한다.
 
 시험용 한 팔 데이터셋으로 확인한 흐름(CPU, 2026-12-19):
 
@@ -178,7 +178,6 @@ preprocessing:
 
 ## 남은 확인
 
-- 한 팔 모델을 실제 팔로 보낼 때 관문을 어디에 끼울지(아래 「한 팔 내보내기·평가·관문」). 토픽 이름이 걸려 있어 `docs/interfaces.md`에서 먼저 정한다.
 - `scripts/model_archive.py`는 양팔 영상 순서를 `top`, `side`로 고정해 검사한다. 실제 Cyclo 변환 결과 `Task_1_towel_t1_*`는 `side`, `top` 순서라 보관 폴더를 만들지 못한다(2026-12-19 확인, P1b 전부터 그랬다).
 - Cyclo 변환 결과의 state/action 성분 이름이 `left_joint1` … 인지(실제 녹화 첫 에피소드, `PLAN.md` 3단계 6번)
 - 학습 해상도(Cyclo 녹화 영상 크기)에서 SmolVLA 배치와 속도, ACT와 SmolVLA의 실제 팔 성공률 비교(4단계)

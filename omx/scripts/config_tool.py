@@ -69,6 +69,12 @@ def select(data, names):
 
 
 def cyclo_config(set_name, cameras):
+    """One set as its own robot type. The action topic is the policy topic, not the follower input:
+    the policy gate (policy_gate.py --set) checks each target before it reaches the follower, and
+    while the leader drives the follower policy_record_relay.py copies its commands there to be recorded.
+    """
+    sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+    from policy_gate import policy_topic
     robot_type = f'omx_{set_name}'
     images = {
         name: {
@@ -92,7 +98,7 @@ def cyclo_config(set_name, cameras):
         },
         'action': {
             'arm': {
-                'topic': f'/{set_name}/leader/joint_trajectory',
+                'topic': policy_topic(set_name),
                 'msg_type': 'trajectory_msgs/msg/JointTrajectory',
                 'joint_names': list(JOINTS),
             },
@@ -119,12 +125,15 @@ def cyclo_dual_config(cameras):
         fail(f'omx_dual 설정을 만들 수 없습니다: {error}')
 
 
-def dual_check(path):
-    """Fail unless configs/dual_arm.yaml can be used by the policy gate and ./omx pose."""
+def dual_check(path, set_name=None, sets_file=DEFAULT_FILE):
+    """Fail unless configs/dual_arm.yaml can be used by the policy gate and ./omx pose.
+
+    set_name: check it for the one-set gate (policy_gate.py --set) instead of omx_dual.
+    """
     sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
-    from policy_gate import load_config
+    from policy_gate import gate_arms, load_config
     try:
-        load_config(path)
+        load_config(path, gate_arms(set_name, sets_file)[0])
     except ValueError as error:
         fail(f'configs/dual_arm.yaml 을 쓸 수 없습니다: {error}')
 
@@ -138,8 +147,9 @@ def main():
     sub.add_parser('cameras')
     sub.add_parser('cyclo-config').add_argument('set')
     sub.add_parser('cyclo-dual-config')
-    sub.add_parser('dual-check').add_argument(
-        '--dual-file', default=os.path.join(REPO, 'configs', 'dual_arm.yaml'))
+    check = sub.add_parser('dual-check')
+    check.add_argument('--dual-file', default=os.path.join(REPO, 'configs', 'dual_arm.yaml'))
+    check.add_argument('--set', default=None, help='check for the one-set policy gate of this set')
     sub.add_parser('data-dir').add_argument(
         '--raw', action='store_true', help='print the configured path without checking it here')
     guard = sub.add_parser('guard-check')
@@ -173,7 +183,9 @@ def main():
     elif args.command == 'cyclo-dual-config':
         yaml.safe_dump(cyclo_dual_config(cameras), sys.stdout, sort_keys=False, default_flow_style=False)
     elif args.command == 'dual-check':
-        dual_check(args.dual_file)
+        if args.set is not None:
+            select(data, [args.set])
+        dual_check(args.dual_file, args.set, args.file)
     elif args.command == 'cyclo-config':
         select(data, [args.set])
         yaml.safe_dump(

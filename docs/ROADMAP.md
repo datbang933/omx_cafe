@@ -3,7 +3,7 @@
 | 날짜 | 단계 | 상태 |
 |---|---|---|
 | 2026-12-19 | omx-dual-arm(dhlee)에서 OMX bring-up 가져오기, 현재 보드·카메라로 설정 | 완료 (실제 팔 켜기는 아직) |
-| 2026-12-19 | OMX 한 팔 pick and place: 얼음 모형을 컵에 넣기, π0.5 시도 ([plan](plan/2026-12-19-ice-to-cup-pi05.md)) | P1 완료(시험 222개), P1b 완료(시험 237개, 관문 실행 경로 연결은 토픽 미정), T1은 Thor 접속 대기, P2~는 bring-up 뒤 |
+| 2026-12-19 | OMX 한 팔 pick and place: 얼음 모형을 컵에 넣기, π0.5 시도 ([plan](plan/2026-12-19-ice-to-cup-pi05.md)) | P1 완료(시험 222개), P1b·P1c 완료(시험 250개, 정책 토픽 `/left/policy/joint_trajectory`), T1은 Thor 사용 허락됨(다음 세션), P2~는 bring-up 4단계(월요일) 뒤 |
 | 2026-12-19 | 작업 기록 hook(HANDOFF.md)과 git 로컬 설정 ([plan](plan/2026-12-19-handoff-hook-git.md)) | 완료 (원격·이메일 미정) |
 | 2026-12-19 | 이전 PLAN.md·TODOs.md 검토, 가져올 것 정리 ([plan](plan/2026-12-19-prev-plan-review.md)) | 완료 |
 | 2026-12-19 | bring-up 확인 1단계: 카메라 이름 top + wrist ([plan](plan/2026-12-19-bringup-verify.md)) | 완료 |

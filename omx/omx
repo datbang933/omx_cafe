@@ -329,12 +329,25 @@ cmd_start() {
         say "충돌 방지: 켜짐 (configs/guard.yaml)"
     fi
 
-    local dual=0
-    if is_dual "$names" && [ "$leader" = 0 ]; then
-        dual=1
+    # The policy gate runs only without the leaders (--no-leader): it sends the checked
+    # policy targets to /<set>/leader/joint_trajectory, which the leader uses otherwise.
+    # Two sets left, right: omx_dual gate. One set: the one-set gate (--set).
+    local gate=""
+    if [ "$leader" = 0 ] && is_dual "$names"; then
+        gate=:dual
+    elif [ "$leader" = 0 ] && [ "$count_sets" = 1 ]; then
+        gate="$names"
+    elif [ "$leader" = 0 ]; then
+        warn "정책 명령 관문: 세트가 left, right 두 개가 아니라 켜지 않습니다. 모델의 목표는 팔로워에 닿지 않습니다."
+    fi
+    if [ -n "$gate" ]; then
         [ -f "$REPO/configs/dual_arm.yaml" ] \
-            || die "리더 없이 두 세트를 켜려면 configs/dual_arm.yaml 이 있어야 합니다. configs/dual_arm.example.yaml 을 복사해 값을 확인하세요 (README의 '양팔 추론')."
-        config dual-check || die "configs/dual_arm.yaml 을 고친 뒤 다시 시작하세요."
+            || die "리더 없이 켜려면 정책 명령 관문 설정 configs/dual_arm.yaml 이 있어야 합니다. configs/dual_arm.example.yaml 을 복사해 값을 확인하세요 (README의 '양팔 추론')."
+        if [ "$gate" = :dual ]; then
+            config dual-check || die "configs/dual_arm.yaml 을 고친 뒤 다시 시작하세요."
+        else
+            config dual-check --set "$gate" || die "configs/dual_arm.yaml 을 고친 뒤 다시 시작하세요."
+        fi
         if ! running "$CYCLO"; then
             docker start "$CYCLO" >/dev/null 2>&1 \
                 || die "Cyclo 컨테이너가 없어 정책 명령 관문을 켤 수 없습니다. ./omx setup 을 먼저 실행하세요. 팔은 켜지 않았습니다."
@@ -423,7 +436,7 @@ cmd_start() {
     else
         warn "모터 상태 기록을 켜지 않았습니다(--no-monitor). 온도와 경보를 볼 수 없으니 제어 주기를 잴 때만 쓰세요."
     fi
-    [ "$dual" = 1 ] && start_gate
+    [ -n "$gate" ] && start_gate "$gate"
     [ "$ui" = 1 ] && cmd_ui $(echo "$names")
     say ""
     say "끝낼 때는 팔로워 그리퍼를 테이블에 내려놓고: ./omx stop"
@@ -456,12 +469,13 @@ start_monitor() {   # set names, leader flag. A monitor that does not start is r
 GATE_LOG="$RUN/policy_gate.log"
 GATE_TRIALS="$RUN/policy_gate_trials.jsonl"
 
-start_gate() {   # the policy gate, in the Cyclo container. Without it no policy target reaches the followers.
-    local i
+start_gate() {   # :dual or a set name. The policy gate, in the Cyclo container. Without it no policy target reaches the followers.
+    local i one=()
+    [ "$1" = :dual ] || one=(--set "$1" --sets-file "$IN/configs/sets.yaml")
     sync_to "$CYCLO"
     cexec rm -f "$GATE_LOG"
     detached "$CYCLO" "$RUN/policy_gate.pid" "$GATE_LOG" \
-        python3 "$IN/scripts/policy_gate.py" --config "$IN/configs/dual_arm.yaml" --record "$GATE_TRIALS"
+        python3 "$IN/scripts/policy_gate.py" --config "$IN/configs/dual_arm.yaml" --record "$GATE_TRIALS" "${one[@]}"
     for i in $(seq 1 30); do
         if cexec grep -a -q 'Policy gate:' "$GATE_LOG" 2>/dev/null; then
             say "정책 명령 관문: 켜짐. 모델의 목표는 관문과 충돌 방지를 거쳐 팔로워로 갑니다."
@@ -688,7 +702,7 @@ stop_pid() {   # container, pid file
 }
 
 # Robot processes still running in the robot container: "<count> <name>" per name.
-ROBOT_PROCS='ros2_control_node|connect_guard\.py|omx_collision_guard\.[a-z_]+|dxl_monitor\.py|dual_relay\.py|scripts/pose\.py|usb_cam_node_exe'
+ROBOT_PROCS='ros2_control_node|connect_guard\.py|omx_collision_guard\.[a-z_]+|dxl_monitor\.py|dual_relay\.py|policy_record_relay\.py|scripts/pose\.py|usb_cam_node_exe'
 robot_left() {
     docker exec "$ROBOT" ps -eo args --no-headers 2>/dev/null \
         | grep -o -E "$ROBOT_PROCS" | sort | uniq -c | sed -E 's/^ *//'
@@ -756,6 +770,7 @@ cmd_status() {
         say "카메라: $(count "$ROBOT" '^usb_cam_node_ex')대"
         say "모터 상태 기록: $(pid_alive "$ROBOT" "$RUN/monitor.pid" && echo 켜짐 || echo 꺼짐)"
         say "관절 이름 중계(omx_dual): $(rexec pgrep -f 'scripts/dual_relay\.py' >/dev/null 2>&1 && echo 켜짐 || echo 꺼짐)"
+        say "리더 명령 녹화 중계(/<세트>/policy/joint_trajectory): $(rexec pgrep -f 'scripts/policy_record_relay\.py' >/dev/null 2>&1 && echo 켜짐 || echo 꺼짐)"
         if rexec pgrep -f omx_collision_guard.node >/dev/null 2>&1; then
             say "충돌 방지: 켜짐"
             rexec sh -c "grep -a 'collision_guard\]: ' $LAUNCH_LOG 2>/dev/null | tail -1" \

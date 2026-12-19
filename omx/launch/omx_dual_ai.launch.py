@@ -41,6 +41,11 @@ publishes both followers' joint states under per-arm names for the omx_dual
 robot type and, with the leaders, their commands as the recorded action. With
 leader:=false it relays the joint states only: the policy gate, started by
 ./omx in the Cyclo Intelligence container, takes the policy targets.
+
+With the leaders, every set also gets scripts/policy_record_relay.py: it copies
+/<set>/leader/joint_trajectory to /<set>/policy/joint_trajectory, the action
+topic of the one-set robot type omx_<set>, so Cyclo records the leader commands.
+With leader:=false it does not run; ./omx starts the one-set policy gate instead.
 """
 import math
 import os
@@ -69,6 +74,7 @@ SET_NAME = re.compile(r'^[a-z][a-z0-9_]*$')
 REAL_PLUGIN = 'dynamixel_hardware_interface/DynamixelHardware'
 CONNECT_GUARD = os.path.join(REPO_ROOT, 'scripts', 'connect_guard.py')
 DUAL_RELAY = os.path.join(REPO_ROOT, 'scripts', 'dual_relay.py')
+POLICY_RECORD_RELAY = os.path.join(REPO_ROOT, 'scripts', 'policy_record_relay.py')
 DUAL_SETS = ('left', 'right')
 GUARD_PACKAGE = os.path.join(REPO_ROOT, 'omx_collision_guard')
 DEFAULT_GUARD_FILE = os.path.join(REPO_ROOT, 'configs', 'guard.yaml')
@@ -679,6 +685,8 @@ def launch_setup(context):
                  '--ros-args', '-r', '__node:=dual_relay'],
             output='screen',
         ))
+    if leader:
+        actions += policy_record_relays(sets)
 
     check_all = joint_check(
         BEFORE_START_POSE if leader else BEFORE_READY, 'all',
@@ -690,6 +698,19 @@ def launch_setup(context):
     for name, ports in sets.items():
         actions += one_set(name, ports, use_mock, options, sequence)
     return actions
+
+
+def policy_record_relays(names):
+    """One relay per set, leader commands -> policy topic, for recording (policy_record_relay.py)."""
+    return [
+        ExecuteProcess(
+            name=f'policy_record_relay_{name}',
+            cmd=['python3', POLICY_RECORD_RELAY, '--set', name,
+                 '--ros-args', '-r', f'__node:=policy_record_relay_{name}'],
+            output='screen',
+        )
+        for name in names
+    ]
 
 
 def guard_env():

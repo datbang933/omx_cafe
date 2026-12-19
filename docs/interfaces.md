@@ -24,3 +24,4 @@
 - 컵과 얼음을 작업대에 누가 놓는지(Pinky Pro가 컵을 가져오는가): 미정 (전체 통제, Pinky Pro 담당과)
 - 학습 정책은 스스로 끝났다고 알리지 않는다. 완료 판정(시간 제한 / 카메라 판정)을 OMX가 할지 미정 (전체 통제 담당과)
 - 정책(학습 모델) 행동 토픽: **`/<세트>/policy/joint_trajectory`** (trajectory_msgs/JointTrajectory), 한 팔에서는 `/left/policy/joint_trajectory`. 2026-12-19 사용자 확정. 정책 명령 관문이 범위 검사 후 `/<세트>/leader/joint_trajectory`로 넘긴다. 전체 통제 담당에게 공유 필요(정책을 켜고 끄는 방법은 미정). 근거: plan/2026-12-19-ice-to-cup-pi05.md P1c
+  - 주의(P1c 구현): 리더로 녹화할 때는 이 토픽에 **정책이 아니라 리더 명령**이 흐른다(`policy_record_relay.py`가 복사. Cyclo가 녹화와 추론에 같은 행동 토픽을 쓰기 때문). 정책 추론은 `./omx start <세트> --no-leader`일 때만 관문을 거쳐 팔로워로 간다. 전체 통제가 이 토픽을 "정책 출력"으로 읽으면 안 된다. 전체 통제 담당에게 알릴 것.

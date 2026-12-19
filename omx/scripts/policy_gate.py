@@ -8,9 +8,14 @@ interfaces package of the /policy/inference_command service.
 PolicyGate takes the arms and cameras it guards (default: the omx_dual left, right
 and top, side). With one arm (arms=(<set>,), cameras from configs/sets.yaml) it
 checks a 6-DOF step the same way: limits (reject or clamp), max_step, timeouts,
-stop. GateNode is still wired for omx_dual only: in the one-arm Cyclo setup the
-policy publishes straight to /<set>/leader/joint_trajectory, and putting the gate
-in between needs a new topic name (docs/interfaces.md, not decided).
+stop.
+
+GateNode runs in one of two ways (gate_topics):
+    omx_dual  /omx_dual/<arm>/joint_trajectory (left, right paired) -> /<arm>/leader/joint_trajectory
+    one set   /<set>/policy/joint_trajectory                        -> /<set>/leader/joint_trajectory
+The one-set policy topic is docs/interfaces.md's. ./omx starts the gate only
+without the leaders (--no-leader), so it never sits between a leader and its
+follower.
 """
 
 from __future__ import annotations
@@ -61,6 +66,48 @@ GUARD_INPUT_TOPICS: dict[str, str] = {
 GUARD_EVENTS_TOPIC = '/collision_guard/events'
 MONITOR_ALARM_TOPIC = '/dxl_monitor/alarm'
 MONITOR_STATUS_TOPIC = '/dxl_monitor/status'
+
+
+def policy_topic(set_name: str) -> str:
+    """One-set policy action topic (docs/interfaces.md): the policy publishes here, the gate reads it.
+
+    The one-set Cyclo robot type (config_tool.py cyclo_config) uses it as its action
+    topic, so it is also what Cyclo records: while the leader drives the follower,
+    policy_record_relay.py copies the leader commands onto it.
+    """
+    return f'/{set_name}/policy/joint_trajectory'
+
+
+def command_topic(set_name: str) -> str:
+    """Follower command input of a set: the leader, the gate and ./omx pose publish here."""
+    return f'/{set_name}/leader/joint_trajectory'
+
+
+def gate_topics(arms: Sequence[str] = ARMS, cameras: Sequence[str] = CAMERAS) -> dict[str, dict[str, str]]:
+    """The topics GateNode reads and writes for these arms and cameras.
+
+    arms is either the omx_dual pair (left, right: policy on /omx_dual/<arm>/joint_trajectory)
+    or one set from configs/sets.yaml (policy on policy_topic(set)).
+    """
+    arms = _check_arms(arms)
+    if len(arms) == 2 and set(arms) == set(ARMS):
+        try:
+            from dual_relay import action_topic
+        except ImportError:  # pragma: no cover - package import fallback
+            from scripts.dual_relay import action_topic
+        policy = {arm: action_topic(arm) for arm in arms}
+    elif len(arms) == 1:
+        policy = {arms[0]: policy_topic(arms[0])}
+    else:
+        raise ValueError(f'관문은 한 세트 또는 omx_dual(left, right)만 맡습니다: {arms!r}')
+    if isinstance(cameras, (str, bytes)) or not isinstance(cameras, Sequence) or not cameras:
+        raise ValueError(f'카메라 이름 목록이 올바르지 않습니다: {cameras!r}')
+    return {
+        'policy': policy,
+        'output': {arm: command_topic(arm) for arm in arms},
+        'state': {arm: f'/{arm}/joint_states' for arm in arms},
+        'image': {cam: f'/{cam}/image_raw/compressed' for cam in cameras},
+    }
 INFERENCE_COMMAND_SERVICE = '/policy/inference_command'
 INFERENCE_STOP_COMMAND = 4
 
@@ -929,19 +976,23 @@ class _ArmStill:
 
 
 class GateNode:  # pragma: no cover - needs ROS and the Cyclo interfaces package
-    """Policy gate between the omx_dual action topics and the collision guard inputs."""
+    """Policy gate between the policy action topics and the follower command inputs (gate_topics).
 
-    def __init__(self, node, config: Mapping[str, Any], record_path: str | None) -> None:
+    omx_dual (arms left, right): one step is a left and a right message, paired by StepPairer.
+    One set (arms=(<set>,)): every message is one step.
+    """
+
+    def __init__(self, node, config: Mapping[str, Any], record_path: str | None,
+                 arms: Sequence[str] = ARMS, cameras: Sequence[str] = CAMERAS) -> None:
         from rclpy.qos import qos_profile_sensor_data
         from sensor_msgs.msg import CompressedImage, JointState
         from std_msgs.msg import String
         from trajectory_msgs.msg import JointTrajectory
         from interfaces.srv import InferenceCommand
 
-        try:
-            from dual_relay import action_topic
-        except ImportError:
-            from scripts.dual_relay import action_topic
+        topics = gate_topics(arms, cameras)
+        self.arms = tuple(arms)
+        self.paired = len(self.arms) == 2
 
         self.node = node
         self.log = node.get_logger()
@@ -955,7 +1006,8 @@ class GateNode:  # pragma: no cover - needs ROS and the Cyclo interfaces package
             joint_limits=config['limits'], max_step=config['max_step'],
             state_timeout_s=timeouts['state_s'], image_timeout_s=timeouts['image_s'],
             monitor_timeout_s=timeouts['monitor_s'],
-            out_of_range=config.get('out_of_range', 'reject'))
+            out_of_range=config.get('out_of_range', 'reject'),
+            arms=self.arms, cameras=tuple(cameras))
         self.settings = config['gate']
         self.pairer = StepPairer(self.settings['pair_window_s'])
         self.trial = 0
@@ -969,17 +1021,18 @@ class GateNode:  # pragma: no cover - needs ROS and the Cyclo interfaces package
         self.stop_code: int | None = None
         self.said: dict[str, float] = {}
 
-        self.out = {arm: node.create_publisher(JointTrajectory, GUARD_INPUT_TOPICS[arm], 10) for arm in ARMS}
+        self.out = {arm: node.create_publisher(JointTrajectory, topics['output'][arm], 10) for arm in self.arms}
         self.state_pub = node.create_publisher(String, GATE_STATE_TOPIC, 10)
         self.stop_client = node.create_client(InferenceCommand, INFERENCE_COMMAND_SERVICE)
-        for arm in ARMS:
+        for arm in self.arms:
             node.create_subscription(
-                JointTrajectory, action_topic(arm), lambda m, a=arm: self.on_policy(a, m), 100)
+                JointTrajectory, topics['policy'][arm], lambda m, a=arm: self.on_policy(a, m), 100)
             node.create_subscription(
-                JointState, STATE_TOPICS[arm], lambda m, a=arm: self.on_state(a, m), 10)
-        for camera in CAMERAS:
+                JointState, topics['state'][arm], lambda m, a=arm: self.on_state(a, m), 10)
+        for camera in cameras:
             node.create_subscription(
-                CompressedImage, IMAGE_TOPICS[camera], lambda m, c=camera: self.on_image(c), qos_profile_sensor_data)
+                CompressedImage, topics['image'][camera], lambda m, c=camera: self.on_image(c),
+                qos_profile_sensor_data)
         node.create_subscription(String, MONITOR_STATUS_TOPIC, self.on_monitor_status, 10)
         node.create_subscription(String, MONITOR_ALARM_TOPIC, self.on_monitor_alarm, 10)
         node.create_subscription(String, GUARD_EVENTS_TOPIC, self.on_guard_event, 100)
@@ -987,8 +1040,8 @@ class GateNode:  # pragma: no cover - needs ROS and the Cyclo interfaces package
         node.create_timer(TICK_S, self.on_tick)
         node.create_timer(STATE_PERIOD_S, self.publish_state)
         self.log.info(
-            f'Policy gate: {action_topic("left")}, {action_topic("right")} -> '
-            f'{GUARD_INPUT_TOPICS["left"]}, {GUARD_INPUT_TOPICS["right"]}. '
+            f'Policy gate: {", ".join(topics["policy"][a] for a in self.arms)} -> '
+            f'{", ".join(topics["output"][a] for a in self.arms)}. '
             'A trial starts with the first policy target after a pause.')
 
     @staticmethod
@@ -1046,6 +1099,10 @@ class GateNode:  # pragma: no cover - needs ROS and the Cyclo interfaces package
             self.pairer.clear()
             return
         bundle = (tuple(msg.joint_names), list(msg.points[0].positions), msg.points[0].time_from_start)
+        if not self.paired:
+            decision = self.gate.submit({arm: bundle[:2]}, now)
+            self.emit(decision, ((arm, bundle[2]),))
+            return
         if arm == 'left':
             self.pairer.left(bundle, now)
             return
@@ -1054,6 +1111,10 @@ class GateNode:  # pragma: no cover - needs ROS and the Cyclo interfaces package
             return
         (lnames, lpos, ltime), (rnames, rpos, rtime) = pair
         decision = self.gate.submit_step((lnames, lpos), (rnames, rpos), now)
+        self.emit(decision, (('left', ltime), ('right', rtime)))
+
+    def emit(self, decision: StepDecision, times) -> None:
+        """Sends an accepted step to every arm, or stops / counts the rejection."""
         if decision.stop_action is not None:
             self.handle(decision.stop_action)
             return
@@ -1061,7 +1122,7 @@ class GateNode:  # pragma: no cover - needs ROS and the Cyclo interfaces package
             self.reject(decision.reason or '목표를 보내지 않음')
             return
         self.record['accepted'] += 1
-        for arm_name, when in (('left', ltime), ('right', rtime)):
+        for arm_name, when in times:
             names, positions = decision.targets[arm_name]
             self.send(arm_name, names, positions, when)
 
@@ -1090,7 +1151,8 @@ class GateNode:  # pragma: no cover - needs ROS and the Cyclo interfaces package
             'trial': self.trial, 'start': self.wall(), 'accepted': 0, 'rejected': 0,
             'reject_reasons': {}, 'late_messages': 0, 'guard_events': [],
         }
-        self.log.info(f'Trial {self.trial} started. Reading the present pose of both followers again.')
+        self.log.info(f'Trial {self.trial} started. Reading the present pose of '
+                      f'{", ".join(self.arms)} again.')
         return True
 
     def reject(self, reason: str) -> None:
@@ -1098,7 +1160,8 @@ class GateNode:  # pragma: no cover - needs ROS and the Cyclo interfaces package
             self.record['rejected'] += 1
             key = reason.split(':')[0]
             self.record['reject_reasons'][key] = self.record['reject_reasons'].get(key, 0) + 1
-        self.say('reject', f'정책 목표를 두 팔 모두 보내지 않았습니다: {reason}')
+        what = '두 팔 모두' if self.paired else '팔로워에'
+        self.say('reject', f'정책 목표를 {what} 보내지 않았습니다: {reason}')
 
     def send(self, arm: str, names: Sequence[str], positions: Sequence[float], when=None) -> None:
         from trajectory_msgs.msg import JointTrajectoryPoint
@@ -1119,9 +1182,10 @@ class GateNode:  # pragma: no cover - needs ROS and the Cyclo interfaces package
         now = self.now()
         self.pairer.clear()
         self.stop_started = now
-        self.log.error(f'STOP: {action.reason}. Holding both followers and stopping the policy.')
+        self.log.error(f'STOP: {action.reason}. Holding the followers ({", ".join(self.arms)}) '
+                       'and stopping the policy.')
         deadline = now + self.settings['stop_confirm_s']
-        for arm in ARMS:
+        for arm in self.arms:
             target = action.hold_targets.get(arm)
             if target is None:
                 self.gate.record_arm_stop_result(arm, False, '지금 자세를 몰라 자세 유지 궤적을 보내지 못함')
@@ -1172,12 +1236,12 @@ class GateNode:  # pragma: no cover - needs ROS and the Cyclo interfaces package
             if still.result is not None and self.gate.arm_stop_ok[arm] is None:
                 self.gate.record_arm_stop_result(arm, *still.result)
         settled = (self.gate.stop_service_ok is not None
-                   and all(self.gate.arm_stop_ok[a] is not None for a in ARMS))
+                   and all(self.gate.arm_stop_ok[a] is not None for a in self.arms))
         if not settled:
             return
         if self.gate.stop_confirmed():
             self.log.info(f'Stop confirmed in {now - self.stop_started:.2f} s: the policy stopped '
-                          'and both followers hold their pose.')
+                          'and the followers hold their pose.')
         else:
             self.blocked_reason = ', '.join(self.gate.unconfirmed_reasons())
             self.log.error(f'Stop not confirmed: {self.blocked_reason}. Policy targets stay blocked. '
@@ -1186,7 +1250,7 @@ class GateNode:  # pragma: no cover - needs ROS and the Cyclo interfaces package
             self.record.update(
                 confirm_s=round(now - self.stop_started, 3), stop_confirmed=self.gate.stop_confirmed(),
                 stop_service=[self.gate.stop_service_ok, self.gate.stop_service_detail],
-                arms={a: [self.gate.arm_stop_ok[a], self.gate.arm_stop_detail[a]] for a in ARMS})
+                arms={a: [self.gate.arm_stop_ok[a], self.gate.arm_stop_detail[a]] for a in self.arms})
         self.stop_started = None
         self.still = {}
         self.finish('stopped', now)
@@ -1225,17 +1289,51 @@ class GateNode:  # pragma: no cover - needs ROS and the Cyclo interfaces package
         self.state_pub.publish(self.String(data=json.dumps(state, ensure_ascii=False)))
 
 
+DEFAULT_SETS_FILE = os.path.join(os.path.dirname(DEFAULT_CONFIG), 'sets.yaml')
+
+
+def gate_arms(set_name: str | None, sets_file: str = DEFAULT_SETS_FILE) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """(arms, cameras) the gate guards: omx_dual without a set, else the set and the cameras of sets.yaml."""
+    if set_name is None:
+        return tuple(ARMS), tuple(CAMERAS)
+    import yaml
+
+    if not os.path.isfile(sets_file):
+        raise ValueError(f'{sets_file} 이 없습니다.')
+    with open(sets_file, encoding='utf-8') as f:
+        try:
+            data = yaml.safe_load(f) or {}
+        except yaml.YAMLError as exc:
+            raise ValueError(f'{os.path.basename(sets_file)} 을 읽지 못했습니다: {exc}') from exc
+    sets = data.get('sets') if isinstance(data, Mapping) else None
+    if not isinstance(sets, Mapping) or set_name not in sets:
+        known = ', '.join(map(str, sets)) if isinstance(sets, Mapping) else '없음'
+        raise ValueError(f'{os.path.basename(sets_file)} 에 세트 {set_name!r} 가 없습니다(세트: {known}).')
+    cameras = data.get('cameras')
+    if not isinstance(cameras, Mapping) or not cameras:
+        raise ValueError(f'{os.path.basename(sets_file)} 에 카메라가 없어 관문이 영상 끊김을 볼 수 없습니다.')
+    arms = _check_arms((set_name,))
+    names = tuple(str(c) for c in cameras)
+    gate_topics(arms, names)
+    return arms, names
+
+
 def main(argv: Sequence[str] | None = None) -> int:  # pragma: no cover - needs ROS
     import rclpy
     from rclpy.executors import ExternalShutdownException
 
     args_in = rclpy.utilities.remove_ros_args(sys.argv if argv is None else ['policy_gate', *argv])[1:]
-    parser = argparse.ArgumentParser(description='OMX dual-arm policy gate (SPEC-300 4.4).')
+    parser = argparse.ArgumentParser(description='OMX policy gate (SPEC-300 4.4): omx_dual, or one set with --set.')
     parser.add_argument('--config', default=DEFAULT_CONFIG, help='configs/dual_arm.yaml')
     parser.add_argument('--record', default=None, help='file the trial records are appended to (JSON lines)')
+    parser.add_argument('--set', default=None,
+                        help='guard one set of configs/sets.yaml (policy on /<set>/policy/joint_trajectory). '
+                             'Without it: omx_dual left and right')
+    parser.add_argument('--sets-file', default=DEFAULT_SETS_FILE, help='configs/sets.yaml (with --set)')
     args = parser.parse_args(args_in)
     try:
-        config = load_config(args.config)
+        arms, cameras = gate_arms(args.set, args.sets_file)
+        config = load_config(args.config, arms)
     except ValueError as error:
         print(error, file=sys.stderr)
         return 2
@@ -1247,7 +1345,7 @@ def main(argv: Sequence[str] | None = None) -> int:  # pragma: no cover - needs 
         return 1
     rclpy.init(args=sys.argv if argv is None else None)
     node = rclpy.create_node('policy_gate')
-    GateNode(node, config, args.record)
+    GateNode(node, config, args.record, arms, cameras)
     try:
         rclpy.spin(node)
     except (KeyboardInterrupt, ExternalShutdownException):
