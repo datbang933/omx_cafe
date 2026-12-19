@@ -2,3 +2,17 @@ __pycache__/
 *.pyc
 .venv/
 .claude/settings.local.json
+.pytest_cache/
+
+# 녹화 데이터, 학습 결과, 모델, 영상 (Hugging Face 등에 따로 올린다)
+*.mcap
+*.db3
+*.safetensors
+*.ckpt
+*.pt
+*.pth
+*.mp4
+*.avi
+*.mkv
+outputs/
+wandb/
