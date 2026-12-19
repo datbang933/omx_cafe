@@ -35,7 +35,11 @@
   - 양팔·한 팔 모두 되는 구조를 그대로 두었다.
   - 컨테이너 안 경로는 `/opt/cafe-omx`.
   - 테스트 222개 통과(2026-12-19): `cd omx && python3 -m pytest -q scripts/test omx_collision_guard/test ui/test learning/test`
-- **첫 작업(2026-12-19 결정):** 한 팔로 스테인레스 큐브(카페 얼음 대용)를 컵에 넣기, π0.5 미세조정으로 시도. 계획: `docs/plan/2026-12-19-ice-to-cup-pi05.md`. P1(한 팔 학습 경로) 완료. 학습은 사용자의 Thor(`mrod@100.87.151.16`, SSH 키 설정 대기)에서 해 볼 예정.
+- **첫 작업(2026-12-19 결정):** 한 팔로 스테인레스 큐브(카페 얼음 대용, 약 100 g 추정, 크기·무게 측정 대기)를 플라스틱 컵에 넣기, π0.5 미세조정으로 시도. 계획: `docs/plan/2026-12-19-ice-to-cup-pi05.md`.
+  - P1(한 팔 학습 경로)·P1b(한 팔 내보내기·평가·관문 로직) 완료, 시험 237개.
+  - P1c(관문을 실행 경로에: `/left/policy/joint_trajectory` → 관문 → `/left/leader/joint_trajectory`, 토픽 사용자 확정) 2026-12-19 저녁 developer에게 맡김. 끝났는지는 plan 문서 「결과 > P1c」로 확인.
+  - Thor(`mrod@100.87.151.16`): 이 PC 키로 접속 됨. 메모리 122 GB 중 58 GB를 다른 서비스(vLLM, RAG, STT/TTS, XR 등 9개 컨테이너)가 씀. 사용자 결정: Thor를 쓰는 동안 9개를 꺼도 되고, 끝나면 9개를 다시 켠다(끄기 전에 다시 켜는 방법을 기록).
+- **다음 세션 시작 순서:** (1) P1c 결과 확인 (2) bring-up 4단계 남은 2회는 사용자가 월요일에 하기로 함, 그때 허락을 받고 진행(팔 움직임, 30분 정도) (3) T1(Thor). 큐브 크기·무게는 사용자 측정 대기.
 - **하드웨어 (2026-12-19 확인):** 한 세트만 연결돼 있고, 모두 USB 허브 하나에 꽂혀 있다.
   - 리더 보드 `AF278552…`, 팔로워 보드 `FDC73ADC…`. 모터 ID로 구분했다(리더 1~6, 팔로워 11~16).
   - 카메라 `top` = SNAP U2. 위에서 작업대를 내려다본다.
@@ -43,12 +47,12 @@
   - 모두 by-id 경로로 `omx/configs/sets.yaml`에 적었다. 이 파일은 PC 전용이라 git에 넣지 않는다.
 - **bring-up 확인(2026-12-19, `docs/plan/2026-12-19-bringup-verify.md`):**
   - 1단계 카메라 이름 top + wrist(코드) 완료. 3단계 카메라 MJPG 640×480 30 fps 통과, 값은 `sets.yaml`.
-  - 2단계 보드 읽기 통과. **리더 공급 전압 미달: 정지 4.4~4.5 V, 구동 중 최저 3.3 V(XL330 사양 하한 3.7 V 아래).** 리더를 PC 포트나 전원 있는 허브로 옮기는 조치를 사용자에게 요청 중.
-  - 4단계 첫 구동: 사용자가 `./omx start left`로 켜서 리더 추종 1회 성공(14:17~17:54), 모터 기록 끊김·오류 0건, 최고 49 °C. 남은 것: 2회 더, 관절별 방향, joints 대조. 리더 전원 해결 뒤.
+  - 2단계 보드 읽기 통과. 리더 공급 전압이 낮다(구동 중 중앙값 4.3 V, 최저 3.3 V, XL330 하한 3.7 V). 이전 프로젝트는 같은 허브 연결로 더 낮았는데(최저 3.0 V) 수건 ACT에 성공했고, 오늘 리더 통신·하드웨어 오류 0건이라 허용. 리더 오류가 나면 전원 분리를 시험한다.
+  - 4단계 첫 구동: 사용자가 `./omx start left`로 켜서 리더 추종 1회 성공(14:17~17:54), 모터 기록 끊김·오류 0건, 최고 49 °C. 남은 것: 2회 더, 관절별 방향, joints 대조. 사용자 허락 대기.
 - **작업 기록:** hook이 이 문서 6절과 `docs/worklog/`, 노션(`작업 기록 YYYY-MM-DD`, 토큰은 `~/.config/cafe-notion/`)에 남긴다.
 - **아직 안 한 것:**
   - 새 보드의 그리퍼 맞춤값(`leader_gripper_map`) 재기
-  - GitHub 원격 저장소 연결, 커밋 이메일 (지금까지 바뀐 파일은 커밋 전)
+- **git (2026-12-19):** 원격 `origin` = `git@github.com:datbang933/omx_cafe.git`(SSH 키 등록됨, push 가능), 커밋 이메일 `datbang933@gmail.com`. `331f3c4`까지 push함.
 
 ## 4. 이전 프로젝트에서 알게 된 것
 
@@ -88,133 +92,206 @@
 
 이전 기록: `docs/worklog/` (날짜별, 오래된 블록부터 옮김)
 
-### 2026-12-19 18:09 작업
+### 2026-12-19 18:30 프롬프트
 
-```markdown
-bring-up 2·3단계 결과가 왔는데, 먼저 말씀드릴 것이 있습니다. **이 PC에서 planner 세션 두 개가 같은 일을 동시에 하고 있었습니다.**
+```text
+토픽 이름 /left/policy/joint_trajectory로 해
 
-## 두 세션이 겹침
-- `claude --agent planner`가 두 개 떠 있습니다. 하나는 약 3시간 40분 전에, 하나는 약 20분 전에 켜졌습니다.
-- 다른 세션도 bring-up 2·3단계를 맡겨서 이미 결과를 적어 두었습니다(17:55, 18:06). 제가 맡긴 developer도 같은 일을 했습니다.
-- 두 쪽이 카메라를 번갈아 켜고 끈 흔적이 있습니다. 제 쪽 3단계는 그 사이 `./omx cameras`가 실패해 멈췄습니다. 실패 원인이 그 충돌인지, 아래 브라우저 때문인지는 가리지 못했습니다.
-- 서로 다른 결과가 섞이지 않게, 3단계 판정은 다른 세션의 "통과" 기록을 따르기로 문서에 적었습니다. ROADMAP도 다른 세션이 고친 내용을 그대로 두었습니다.
-- **세션 하나만 남겨 주세요.** 이 세션을 계속 쓰실 거면 다른 창을 닫으시면 됩니다. 저쪽을 쓰실 거면 이 세션을 닫으셔도 됩니다. 문서는 모두 같은 파일에 있습니다.
 
-## bring-up 결과 (두 세션 결과를 합친 것)
-| 단계 | 결과 |
-|---|---|
-| 2. 보드 읽기 | 3번 모두 읽힘. 1번 관절 ±10° 안, 하드웨어 오류 0 |
-| 2. 전압 | **리더에 문제 있음.** 아래 참고 |
-| 3. 카메라 | 두 대가 함께 30 fps (60초씩 3번). 손목 영상에 그리퍼 손가락이 보이는지는 직접 확인해 주셔야 함 |
 
-**리더 전압이 모자랍니다.** 이것이 가장 중요한 결과입니다.
-- 리더 모터(XL330)는 3.7~6.0 V에서 쓰도록 되어 있습니다(ROBOTIS e-Manual).
-- 멈춰 있을 때는 4.4 V였습니다.
-- 오전에 3시간 36분 동안 팔을 켜 두었을 때 기록에서는 최저 3.3 V까지 떨어졌습니다. 3.7 V 아래로 내려간 기록이 0.68%입니다. 오류는 0건이었습니다.
-- 리더는 USB로 전원을 받습니다. 그래서 허브에 카메라 두 대와 함께 꽂혀 있는 것이 원인일 수 있습니다. 확인된 원인은 아닙니다.
-- 앞으로 시범 50개를 녹화하는 동안 리더 값이 튀면 데이터가 나빠집니다. 그래서 녹화 전에 이것부터 해결해야 합니다.
+<pasted_content id="a28f">
+st@ka:~/cafe/omx$ ssh-keygen -t ed25519
+Generating public/private ed25519 key pair.
+Enter file in which to save the key (/home/st/.ssh/id_ed25519): 
+/home/st/.ssh/id_ed25519 already exists.
+Overwrite (y/n)? y
+Enter passphrase (empty for no passphrase): 
+</pasted_content id="a28f">
 
-**팔로워 손목 쪽 모터(ID 14~16)도 확인이 필요합니다.** 6.0~6.1 V로 읽혀서 사양 상한 6.0 V에 걸칩니다. 0.1 V 단위로만 읽혀서 실제로 넘었는지는 알 수 없습니다. 멀티미터로 재거나 ROBOTIS 보드 자료로 확인해야 합니다.
 
-## 해 주실 것
-1. **planner 세션을 하나로 정리**해 주세요.
-2. **Brave 브라우저에서 카메라를 쓰는 탭을 닫아** 주세요. 지금 Brave가 위 카메라(`/dev/video4`)를 잡고 있어서 `./omx`가 카메라를 켜지 못합니다.
-3. **리더 전원:** 전원 어댑터가 따로 있는 USB 허브가 있나요? 없다면 리더 USB만 PC 본체 포트에 바로 꽂아 볼 수 있을까요? 어느 쪽이든 케이블은 직접 옮겨 주셔야 합니다. 그 뒤 리더를 켜고 손으로 움직이면서 전압을 다시 재는 단계를 기획하겠습니다. 리더가 팔로워를 움직이므로 그때 다시 허락을 여쭙겠습니다.
-4. 앞서 부탁드린 Thor SSH 키, 큐브 크기·무게, 컵 재질도 기다리고 있습니다.
-
-P1b(한 팔 모델 내보내기·평가·관문, 코드만)는 계속 진행 중입니다. 그 developer에게는 카메라와 보드를 건드리지 말라고 해 두었습니다.
+허브는 컴퓨터 usb로 전원 받아 통신되는 거 같아.
 ```
+
+### 2026-12-19 18:31 작업
+
+````markdown
+**잠깐, ssh-keygen 창에서 Enter를 누르지 말고 Ctrl+C로 취소해 주세요.**
+
+## SSH 키: 덮어쓰면 GitHub push가 끊깁니다
+- 이 PC에는 이미 SSH 키 `~/.ssh/id_ed25519`가 있습니다. 오늘 18:21에 만들어졌습니다.
+- HANDOFF 3절에 따르면 이 키가 GitHub(`datbang933/omx_cafe`)에 push용으로 등록돼 있습니다.
+- 확인해 보니 `ssh-keygen`은 아직 암호를 묻는 단계에서 기다리고 있고, 기존 키는 그대로 남아 있습니다. 여기서 Enter를 누르면 새 키로 덮어써져서, GitHub에 새 키를 다시 등록하기 전까지 push가 안 됩니다.
+- 키를 새로 만들 필요가 없습니다. 있는 키를 Thor에 그대로 등록하면 됩니다.
+
+```bash
+# ssh-keygen 창에서 Ctrl+C 로 취소한 뒤
+ssh-copy-id mrod@100.87.151.16
+```
+이미 Enter를 눌러 덮어쓰셨다면 알려 주세요. GitHub에 새 공개 키를 다시 등록하는 방법을 안내하겠습니다.
+
+## 토픽 이름 확정, P1c 시작
+- `/left/policy/joint_trajectory`로 정해서 `docs/interfaces.md`에 확정으로 적었습니다. 코드에서는 세트 이름을 따르는 `/<세트>/policy/joint_trajectory`입니다. 이 이름은 나중에 전체 통제 담당에게도 알려야 합니다.
+- P1c(관문을 실제 실행 경로에 연결)를 developer에게 맡겼습니다.
+  - 팔 제어 프로그램을 켜지 않고, 통신(Zenoh)과 관문 노드만 띄워서 가짜 행동 100개로 확인합니다.
+  - 시작 전에 팔 제어 프로그램이 0개인지 확인하고, 아니면 멈추라고 해 두었습니다.
+
+## 허브 전원
+어댑터 없이 PC USB에서 전원을 받는 허브라는 점을 기록했습니다.
+- 리더, 카메라 2대, 팔로워 보드 통신이 PC 포트 하나의 전류를 나눠 씁니다. 리더 전압이 처지는 이유로 가장 그럴듯하지만 확인된 것은 아닙니다.
+- 앞서 정한 대로 지금 연결로 진행합니다. 리더에서 오류가 한 번이라도 나면 리더만 PC 포트로 옮깁니다.
+
+## 아직 답을 기다리는 것
+bring-up 4단계 남은 2회는 팔로워가 움직이는 단계라 허락이 필요합니다. 움직임은 이전 답변에 적은 대로입니다.
+- 팔로워가 스스로 시작 자세로 약 10초 움직입니다.
+- 사용자가 리더를 움직이면 팔로워가 따라갑니다. 관절 1~5와 그리퍼를 하나씩 움직입니다.
+- 끄기 전에 리더로 팔로워 그리퍼를 테이블에 내려놓고 `./omx stop`을 실행합니다.
+- 이것을 2번 합니다. 그중 한 번은 5분 이상 조작하며 모터 상태를 기록합니다.
+
+P1c는 통신만 쓰는 시험이라 팔을 켜지 않아도 됩니다. 4단계도 같은 PC의 통신을 쓰므로, P1c가 끝난 뒤에 시작하겠습니다.
+
+P1c가 끝난 뒤, 팔 옆에 계신 상태에서 팔로워를 2번 켜고(`./omx start left`) 리더로 움직인 뒤 끄는(`./omx stop`) 것을 developer에게 맡겨도 될까요?
+````
 
 변경 파일 (`git status --short`)
 
 ```text
- M ../.gitignore
- M ../docs/HANDOFF.md
- M ../docs/ROADMAP.md
- M ../docs/interfaces.md
- M README.md
- M configs/sets.example.yaml
- M learning/README.md
- M learning/make_synthetic_dataset.py
- M learning/omx_lerobot.py
- M learning/test/test_learning.py
- M learning/train.py
- M scripts/config_tool.py
- M scripts/identify_boards.py
- M scripts/test/test_config_files.py
-?? ../.claude/hooks/
-?? ../.claude/settings.json
-?? ../docs/plan/
-?? ../docs/worklog/
-```
-
-### 2026-12-19 18:11 프롬프트
-
-```text
-다른 planner 세션에서 이어 작업해도 되는 거야?
-```
-
-### 2026-12-19 18:12 작업
-
-```markdown
-네, 다른 planner 세션에서 이어서 작업해도 됩니다. 그런데 확인해 보니 **이미 다른 planner 세션이 동시에 돌고 있습니다.**
-
-## 다른 세션이 이미 하고 있는 것
-- 첫 작업을 정했습니다. **한 팔로 스테인레스 큐브(얼음 대용)를 컵에 넣기, π0.5 시도**입니다. 계획은 `docs/plan/2026-12-19-ice-to-cup-pi05.md`에 있습니다.
-- P1(한 팔 학습 경로)을 마쳤습니다. 시험은 222개 통과로 적혀 있습니다.
-- 그쪽 developer가 `omx/learning/`, `policy_gate.py`, `ui/server.py`를 고쳤습니다.
-- 그 세션은 HANDOFF.md 3절과 ROADMAP도 직접 고쳤습니다.
-- 학습은 Thor에서 할 예정이고, SSH 키 설정을 기다리는 중입니다.
-
-제가 여러 번 여쭸던 "pick and place로 옮길 물건"은 그 세션에서 이미 정해진 것이었습니다.
-
-## 다른 세션으로 넘어가도 되는 이유
-새 세션은 이 대화를 기억하지 못하지만, 필요한 것은 모두 파일에 있습니다.
-- `docs/HANDOFF.md`: 먼저 읽는 요약. 방금 3절의 오래된 내용("실제 팔 아직 안 켜 봄")을 지우고, bring-up 결과와 리더 전압 문제를 적었습니다.
-- `docs/ROADMAP.md`, `docs/plan/*.md`: 단계별 목표, 완료 기준, 결과
-- `docs/worklog/`, 노션: 프롬프트와 작업 원문 기록(hook이 자동으로 남김)
-
-## 두 세션을 동시에 쓸 때의 위험
-1. **팔 제어가 겹칠 수 있습니다.** 한 세션이 팔을 켠 채로 다른 세션이 `./omx stop`을 부르면 팔이 떨어집니다. 팔을 움직이는 단계는 한 세션에서만 하세요.
-2. **같은 파일을 동시에 고칠 수 있습니다.** ROADMAP, HANDOFF 3절, `sets.yaml`, `omx/` 코드가 그렇습니다. 지금까지는 겹친 곳이 없었지만, 양쪽 developer가 같은 파일을 고치면 서로 덮어씁니다.
-3. **기록이 섞입니다.** 두 세션의 기록이 worklog와 노션에 시간순으로 섞여 들어갑니다. 잃는 것은 없지만 읽기가 불편합니다.
-
-## 권하는 방법
-- **앞으로는 한 세션만 쓰기를 권합니다.** 다른 세션이 더 앞선 작업(얼음 넣기)을 하고 있으니, 그쪽으로 모으고 이 세션은 닫으시면 됩니다.
-- 넘어가시면 그 세션에 이렇게 말해 주세요. "HANDOFF.md 3절과 `docs/plan/2026-12-19-bringup-verify.md` 결과 읽어. 리더 전원 문제부터." 그쪽 계획에도 "P2~는 bring-up 뒤"라고 되어 있어서 바로 이어집니다.
-- 지금까지 바뀐 파일(이 세션과 다른 세션 것 모두)은 아직 커밋하지 않았습니다. 세션을 정리하기 전에 한 번 커밋해 두는 것을 권합니다. 커밋하라고 하시면 하겠습니다. 이메일은 아직 정하지 않으셨으니 그때 알려 주세요.
-```
-
-변경 파일 (`git status --short`)
-
-```text
- M .gitignore
  M docs/HANDOFF.md
  M docs/ROADMAP.md
  M docs/interfaces.md
- M omx/README.md
- M omx/configs/sets.example.yaml
+ M docs/plan/2026-12-19-bringup-verify.md
+ M docs/plan/2026-12-19-ice-to-cup-pi05.md
+ M docs/worklog/2026-12-19.md
  M omx/learning/README.md
- M omx/learning/export_cyclo.py
- M omx/learning/make_synthetic_dataset.py
- M omx/learning/offline_eval.py
- M omx/learning/omx_lerobot.py
- M omx/learning/test/test_learning.py
- M omx/learning/train.py
- M omx/scripts/config_tool.py
- M omx/scripts/identify_boards.py
- M omx/scripts/model_archive.py
- M omx/scripts/policy_gate.py
- M omx/scripts/test/test_config_files.py
- M omx/ui/server.py
-?? .claude/hooks/
-?? .claude/settings.json
-?? docs/plan/
-?? docs/worklog/
+ M omx/scripts/test/test_model_archive.py
+ M omx/ui/test/test_server.py
 ```
 
-### 2026-12-19 18:13 프롬프트
+### 2026-12-19 18:34 프롬프트
 
 ```text
-그래 커밋해 적절하게 코멘트 해서
+뭐 하면되는 거라고? 이해 못했어. 
+
+
+
+<pasted_content id="a28f">
+st@ka:~/cafe/omx$ ssh-copy-id mrod@100.87.151.16
+/usr/bin/ssh-copy-id: INFO: attempting to log in with the new key(s), to filter out any that are already installed
+/usr/bin/ssh-copy-id: INFO: 1 key(s) remain to be installed -- if you are prompted now it is to install the new keys
+mrod@100.87.151.16's password: 
+
+Number of key(s) added: 1
+
+Now try logging into the machine, with:   "ssh 'mrod@100.87.151.16'"
+and check to make sure that only the key(s) you wanted were added.
+
+st@ka:~/cafe/omx$ 
+</pasted_content id="a28f">
+
+
+이건 이렇게 했어.
+```
+
+### 2026-12-19 18:35 프롬프트
+
+```text
+이제 오늘 일은 15분 밖에 못하니까 참고해줘.
+```
+
+### 2026-12-19 18:35 작업
+
+```markdown
+Thor 접속은 잘 됐습니다. 걱정했던 키 덮어쓰기도 일어나지 않았습니다. 지금 해 주실 일은 아래 두 가지 질문에 답해 주시는 것뿐입니다.
+
+## 확인한 것
+- **SSH 키:** 기존 키(18:21에 만든 GitHub용 키)가 그대로 있습니다. 그 키가 Thor에 등록돼서 GitHub push도 그대로 됩니다.
+- **Thor 사양 (읽기만 함):**
+  - 메모리 122 GB, 디스크 여유 492 GB
+  - Ubuntu 24.04, JetPack R39
+- **Thor에서 이미 다른 프로그램이 31시간째 돌고 있습니다.**
+  - vLLM, RAG, 음성 인식(STT), 음성 합성(TTS), XR 앱 등 컨테이너 9개입니다.
+  - 이 프로그램들이 메모리를 58 GB 쓰고 있어서, 남은 메모리는 약 64 GB입니다.
+  - π0.5 학습은 메모리를 많이 씁니다. 남은 64 GB로 될지는 실제로 돌려 봐야 압니다. 넘치면 이 서비스들이 멈추거나 학습이 실패할 수 있습니다.
+  - 그래서 Thor에는 아직 아무것도 설치하거나 켜지 않았습니다.
+
+## 질문 1. Thor의 다른 프로그램
+1. 이 서비스들은 누가 쓰는 건가요? 다른 팀원이나 다른 프로젝트가 쓰고 있나요?
+2. π0.5 학습을 돌리는 동안(몇 시간) 이 서비스들을 잠시 꺼도 되나요?
+   - **끌 수 있으면:** 학습 때만 끄고, 끝나면 다시 켜는 방식으로 하겠습니다.
+   - **끌 수 없으면:** 남은 메모리 안에서 학습이 되는지 먼저 짧게 시험하고, 안 되면 다른 방법을 찾겠습니다.
+
+## 질문 2. bring-up 4단계 허락
+지난 답변의 마지막 질문입니다. 이번에는 팔로워가 실제로 움직이기 때문에 허락을 여쭙는 것입니다. 하실 일은 다음과 같습니다.
+1. 팔 옆에 계시고, 팔로워 12 V 플러그를 손 닿는 곳에 둡니다.
+2. 제가 `./omx start left`로 팔을 켜면, 팔로워가 혼자 시작 자세로 약 10초 움직입니다.
+3. 리더를 팔로워와 비슷한 모양으로 맞추면 팔로워가 리더를 따라옵니다. 그러면 제 안내에 따라 리더 관절을 하나씩 움직여 주세요.
+4. 끝나면 리더로 팔로워 그리퍼를 테이블에 내려놓습니다. 그 뒤 제가 `./omx stop`으로 끕니다.
+5. 이것을 2번 합니다.
+
+지금은 팔은 켜지 않는 코드 작업(P1c)이 돌고 있어서, 4단계는 그게 끝난 뒤에 시작합니다.
+
+P1c가 끝난 뒤, 팔 옆에 계신 상태에서 위 순서대로 팔로워를 2번 켜고 끄는 것을 진행해도 될까요?
+```
+
+변경 파일 (`git status --short`)
+
+```text
+ M docs/HANDOFF.md
+ M docs/ROADMAP.md
+ M docs/interfaces.md
+ M docs/plan/2026-12-19-bringup-verify.md
+ M docs/plan/2026-12-19-ice-to-cup-pi05.md
+ M docs/worklog/2026-12-19.md
+ M omx/launch/omx_dual_ai.launch.py
+ M omx/learning/README.md
+ M omx/omx
+ M omx/scripts/config_tool.py
+ M omx/scripts/policy_gate.py
+ M omx/scripts/test/test_model_archive.py
+ M omx/ui/test/test_server.py
+?? omx/scripts/policy_record_relay.py
+```
+
+### 2026-12-19 18:35 작업
+
+```markdown
+15분이면 팔은 오늘 움직이지 않는 게 낫습니다. bring-up 4단계는 2번 반복하고 그중 한 번을 5분 넘게 조작해야 해서, 준비와 정리까지 30분 정도 걸립니다. 중간에 끊기면 팔로워를 안전하게 내려놓기도 어렵습니다. 그래서 4단계는 다음에 하겠습니다.
+
+## 오늘 남은 15분
+- **P1c(관문 연결, 코드만):** developer가 아직 작업 중입니다. 팔은 켜지 않는 작업이라 그대로 두셔도 됩니다. 15분 안에 끝나면 결과를 확인해서 알려 드리겠습니다.
+- **해 주시면 좋은 것 (선택):**
+  1. 스테인레스 큐브 한 변 길이 재기 (자로 1분이면 됩니다)
+  2. Thor의 다른 서비스(vLLM, 음성, XR 등)를 학습하는 동안 잠시 꺼도 되는지 알려 주기
+- **커밋:** 오늘 바뀐 문서와 코드를 커밋할지 말씀해 주세요. 요청이 없으면 하지 않습니다.
+
+## 다음 세션을 위해 적어 둔 것
+HANDOFF 3절에 오늘 상태와 다음에 할 순서를 적었습니다.
+1. P1c 결과 확인 (기획 문서 「결과 > P1c」)
+2. 사용자 허락을 받고 bring-up 4단계 남은 2회 진행 (팔이 움직이므로 30분 정도 잡기)
+3. Thor 사용 범위 답에 따라 T1(Thor에서 π0.5 학습 시험)
+```
+
+변경 파일 (`git status --short`)
+
+```text
+ M docs/HANDOFF.md
+ M docs/ROADMAP.md
+ M docs/interfaces.md
+ M docs/plan/2026-12-19-bringup-verify.md
+ M docs/plan/2026-12-19-ice-to-cup-pi05.md
+ M docs/worklog/2026-12-19.md
+ M omx/launch/omx_dual_ai.launch.py
+ M omx/learning/README.md
+ M omx/omx
+ M omx/scripts/config_tool.py
+ M omx/scripts/policy_gate.py
+ M omx/scripts/test/test_model_archive.py
+ M omx/ui/test/test_server.py
+?? omx/scripts/policy_record_relay.py
+?? omx/scripts/test/test_one_arm_gate_path.py
+```
+
+### 2026-12-19 18:37 프롬프트
+
+```text
+커밋해 줘. 그리고 thor 대답할께 컨테이너 9개는 여기서 thor 사용하는 동안 안 돌아가도 되는 거야. 껏다가 끝나고 다시 9개 키면 될 거 같아. 질문 2는 월요일에 할께. 아 그리고 @docs/HANDOFF.md 랑 노션이 작업일지 남기는 거지?
 ```
