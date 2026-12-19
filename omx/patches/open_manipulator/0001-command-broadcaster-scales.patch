@@ -1,0 +1,69 @@
+diff --git a/ros2_controller/om_joint_trajectory_command_broadcaster/include/joint_trajectory_command_broadcaster/joint_trajectory_command_broadcaster.hpp b/ros2_controller/om_joint_trajectory_command_broadcaster/include/joint_trajectory_command_broadcaster/joint_trajectory_command_broadcaster.hpp
+index cb468f7..380f4f2 100644
+--- a/ros2_controller/om_joint_trajectory_command_broadcaster/include/joint_trajectory_command_broadcaster/joint_trajectory_command_broadcaster.hpp
++++ b/ros2_controller/om_joint_trajectory_command_broadcaster/include/joint_trajectory_command_broadcaster/joint_trajectory_command_broadcaster.hpp
+@@ -103,6 +103,7 @@ protected:
+ 
+   std::vector<std::string> joint_names_;
+   std::vector<double> joint_offsets_;
++  std::vector<double> joint_scales_;
+   std::shared_ptr<rclcpp::Publisher<trajectory_msgs::msg::JointTrajectory>>
+   joint_trajectory_publisher_;
+   std::shared_ptr<realtime_tools::RealtimePublisher<trajectory_msgs::msg::JointTrajectory>>
+diff --git a/ros2_controller/om_joint_trajectory_command_broadcaster/src/joint_trajectory_command_broadcaster.cpp b/ros2_controller/om_joint_trajectory_command_broadcaster/src/joint_trajectory_command_broadcaster.cpp
+index cb60848..92cc85d 100644
+--- a/ros2_controller/om_joint_trajectory_command_broadcaster/src/joint_trajectory_command_broadcaster.cpp
++++ b/ros2_controller/om_joint_trajectory_command_broadcaster/src/joint_trajectory_command_broadcaster.cpp
+@@ -175,6 +175,25 @@ controller_interface::CallbackReturn JointTrajectoryCommandBroadcaster::on_activ
+       // If joint not found in params_.joints, offset remains 0.0
+     }
+   }
++  // Scales, in params_.joints order like offsets (empty: 1.0 for every joint)
++  joint_scales_.assign(joint_names_.size(), 1.0);
++  if (!params_.scales.empty()) {
++    if (params_.scales.size() != params_.joints.size()) {
++      RCLCPP_ERROR(
++        get_node()->get_logger(),
++        "The number of provided scales (%zu) does not match the number of joints in params (%zu).",
++        params_.scales.size(), params_.joints.size());
++      return CallbackReturn::ERROR;
++    }
++    for (size_t i = 0; i < joint_names_.size(); ++i) {
++      for (size_t j = 0; j < params_.joints.size(); ++j) {
++        if (params_.joints[j] == joint_names_[i]) {
++          joint_scales_[i] = params_.scales[j];
++        }
++      }
++    }
++  }
++
+   // No need to init JointState or DynamicJointState messages, only JointTrajectory
+   // will be published. We'll construct it on-the-fly in update()
+ 
+@@ -326,8 +345,8 @@ controller_interface::return_type JointTrajectoryCommandBroadcaster::update(
+         pos_value = -pos_value;
+       }
+ 
+-      // Apply offset
+-      pos_value += joint_offsets_[i];
++      // Apply scale, then offset
++      pos_value = pos_value * joint_scales_[i] + joint_offsets_[i];
+ 
+       traj_msg.points[0].positions[i] = pos_value;
+     }
+diff --git a/ros2_controller/om_joint_trajectory_command_broadcaster/src/joint_trajectory_command_broadcaster_parameters.yaml b/ros2_controller/om_joint_trajectory_command_broadcaster/src/joint_trajectory_command_broadcaster_parameters.yaml
+index 1311aa4..5793c8e 100644
+--- a/ros2_controller/om_joint_trajectory_command_broadcaster/src/joint_trajectory_command_broadcaster_parameters.yaml
++++ b/ros2_controller/om_joint_trajectory_command_broadcaster/src/joint_trajectory_command_broadcaster_parameters.yaml
+@@ -36,6 +36,11 @@ joint_trajectory_command_broadcaster:
+     default_value: [],
+     description: "Offsets of joints to be added to the joint positions."
+   }
++  scales: {
++    type: double_array,
++    default_value: [],
++    description: "Scales of joints, in the order of ``joints``. A position is reversed (reverse_joints), multiplied by its scale, then the offset is added. Empty means 1.0 for every joint."
++  }
+   map_interface_to_joint_state:
+     position: {
+       type: string,

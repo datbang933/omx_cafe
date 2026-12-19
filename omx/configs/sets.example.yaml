@@ -1,0 +1,18 @@
+sets:
+  left:
+    leader_port: /dev/serial/by-id/usb-ROBOTIS_OpenRB-150_<left leader board>-if00
+    follower_port: /dev/serial/by-id/usb-ROBOTIS_OpenRB-150_<left follower board>-if00
+    # 선택. 리더 그리퍼를 팔로워 그리퍼 범위로 옮기는 선형 맵(README 「그리퍼 맞추기」). 리더 보드에 딸린 값이라
+    # ./omx ports 를 다시 해도 그 보드를 따라간다. 없으면 upstream 그대로(부호만 뒤집음).
+    # leader_gripper_map:
+    #   leader: [0.193, -2.313]   # 리더 joint_states 그리퍼 [끝까지 닫음, 끝까지 엶]
+    #   follower: [-0.10, 1.0]    # 팔로워 그리퍼 명령 [닫힘, 열림]. 닫힘은 손가락이 맞닿는 값보다 조금 크게
+  right:
+    leader_port: /dev/serial/by-id/usb-ROBOTIS_OpenRB-150_<right leader board>-if00
+    follower_port: /dev/serial/by-id/usb-ROBOTIS_OpenRB-150_<right follower board>-if00
+cameras:
+  top:
+    device: /dev/v4l/by-id/<top camera>-video-index0
+  side:
+    device: /dev/v4l/by-id/<side camera>-video-index0
+data_dir: <data folder outside the repository>
