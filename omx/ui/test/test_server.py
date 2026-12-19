@@ -149,6 +149,24 @@ class ServerTest(unittest.TestCase):
         self.assertNotEqual(found['lerobot/swapped']['problem'], '')
         self.assertIn('v3.0', found['lerobot/old']['problem'])
 
+    def test_scan_accepts_one_arm_dataset(self):
+        """P1b: a 6-joint omx_<set> dataset (set and cameras from configs/sets.yaml) is not flagged."""
+        sets = self.s.omx_lerobot.load_sets()
+        robot = f'omx_{sets.sets[0]}'
+        joints = list(self.s.omx_lerobot.JOINTS)
+        for name, names in (('one_arm', joints), ('one_arm_swapped', [joints[1], joints[0], *joints[2:]])):
+            meta = self.ws / 'lerobot' / name / 'meta'
+            meta.mkdir(parents=True, exist_ok=True)
+            feats = {'observation.state': {'shape': [6], 'names': names}, 'action': {'shape': [6], 'names': names}}
+            feats.update({f'observation.images.rgb.{c}': {} for c in sets.cameras})
+            (meta / 'info.json').write_text(json.dumps({
+                'codebase_version': 'v3.0', 'total_episodes': 2, 'total_frames': 20, 'fps': 15,
+                'robot_type': robot, 'features': feats}))
+        found = {d['name']: d for d in self.s.scan_datasets()}
+        self.assertEqual(found['lerobot/one_arm']['problem'], '')
+        self.assertEqual(found['lerobot/one_arm']['cameras'], list(sets.cameras))
+        self.assertNotEqual(found['lerobot/one_arm_swapped']['problem'], '')
+
     def test_scan_models(self):
         self.checkpoint('scanme', '001000')
         self.checkpoint('scanme', 'last')

@@ -520,3 +520,83 @@ def test_tc_dua_015_01_check_all_detects_duplicate_model_across_rounds(tmp_path:
     res = _run_cli('check-all', str(data_dir / 'models'))
     assert res.returncode == 1
     assert '중복' in res.stdout
+
+
+def _set_robot_type(meta: Path, robot_type: str) -> None:
+    info = json.loads((meta / 'info.json').read_text(encoding='utf-8'))
+    info['robot_type'] = robot_type
+    (meta / 'info.json').write_text(json.dumps(info), encoding='utf-8')
+
+
+def _one_arm_fixture(tmp_path: Path, *, set_name: str = 'arm_a', prefixed: bool = False,
+                     cameras: tuple[str, ...] = ('wrist', 'top')) -> tuple[Path, Path, Path]:
+    """One-arm (omx_<set>, 6 joints) dataset meta, model and sets.yaml with the same cameras (P1b)."""
+    from dual_arm import JOINTS
+    names = [f'{set_name}_{j}' for j in JOINTS] if prefixed else list(JOINTS)
+    stats = {key: {'mean': [0.0] * 6, 'std': [0.1] * 6, 'min': [-1.0] * 6, 'max': [1.0] * 6}
+             for key in ('observation.state', 'action')}
+    meta = _make_dataset_meta(tmp_path / 'meta_ice', state_names=names, action_names=names,
+                              camera_order=cameras, stats_override=stats)
+    _set_robot_type(meta, f'omx_{set_name}')
+    model = _make_model_dir(tmp_path / 'ckpt_ice', config={'type': 'act', 'chunk_size': 50},
+                            train_config={'batch_size': 8, 'steps': 10})
+    sets_path = _make_sets_yaml(tmp_path / 'sets.yaml', tmp_path / 'data')
+    sets = yaml.safe_load(sets_path.read_text(encoding='utf-8'))
+    side = sets['cameras'].pop('side')
+    sets['cameras'] = {c: (sets['cameras']['top'] if c == 'top' else side) for c in cameras}
+    sets['sets'] = {set_name: sets['sets']['left']}
+    sets_path.write_text(yaml.safe_dump(sets, sort_keys=False), encoding='utf-8')
+    return meta, model, sets_path
+
+
+def test_one_arm_round_create_and_check(tmp_path: Path) -> None:
+    """P1b: a 6-joint ICE round with the sets.yaml cameras (here wrist before top) is archived and checks clean."""
+    from dual_arm import JOINTS
+    for prefixed, sub in ((False, 'plain'), (True, 'prefixed')):
+        base = tmp_path / sub
+        meta, model, sets_path = _one_arm_fixture(base, prefixed=prefixed)
+        res = _run_cli(*_base_create_args(meta, model, sets_path, model=f'act_ice_{sub}', task='ICE',
+                                          dataset_name='ice_r01', round_dir='ice_r01'),
+                       '--chunk-size', '50')
+        assert res.returncode == 0, res.stderr
+        rdir = base / 'data' / 'models' / 'ice_r01'
+        manifest = yaml.safe_load((rdir / 'manifest.yaml').read_text(encoding='utf-8'))
+        expected = [f'arm_a_{j}' for j in JOINTS] if prefixed else list(JOINTS)
+        assert manifest['state_joints'] == expected
+        assert [img['name'] for img in manifest['images']] == ['wrist', 'top']
+        assert set(manifest['cameras']) == {'top', 'wrist'}
+        chk = _run_cli('check', str(rdir))
+        assert chk.returncode == 0, chk.stdout + chk.stderr
+
+        # A manifest with the dual joints or a dual task does not pass for this round.
+        manifest['task'] = 'T1'
+        (rdir / 'manifest.yaml').write_text(yaml.safe_dump(manifest, sort_keys=False), encoding='utf-8')
+        errors = ma.check_round(rdir)
+        assert any(e.field == 'task' for e in errors), errors
+
+
+def test_one_arm_round_rejects_mismatch(tmp_path: Path) -> None:
+    """P1b: dual task on a one-arm dataset, wrong joint order, sets.yaml cameras that differ: refused."""
+    from dual_arm import JOINTS
+    meta, model, sets_path = _one_arm_fixture(tmp_path)
+    res = _run_cli(*_base_create_args(meta, model, sets_path, task='T1', round_dir='x1'), '--chunk-size', '50')
+    assert res.returncode != 0
+    assert '양팔 과제' in res.stderr
+
+    swapped = [JOINTS[1], JOINTS[0], *JOINTS[2:]]
+    bad = _make_dataset_meta(tmp_path / 'meta_bad', state_names=swapped, action_names=swapped,
+                             camera_order=('wrist', 'top'),
+                             stats_override=json.loads((meta / 'stats.json').read_text(encoding='utf-8')))
+    _set_robot_type(bad, 'omx_arm_a')
+    res = _run_cli(*_base_create_args(bad, model, sets_path, task='ICE', round_dir='x2'), '--chunk-size', '50')
+    assert res.returncode != 0
+    assert '한 팔 6개 관절 순서' in res.stderr
+
+    other = _make_dataset_meta(tmp_path / 'meta_cam', state_names=list(JOINTS), action_names=list(JOINTS),
+                               camera_order=('top', 'side'),
+                               stats_override=json.loads((meta / 'stats.json').read_text(encoding='utf-8')))
+    _set_robot_type(other, 'omx_arm_a')
+    res = _run_cli(*_base_create_args(other, model, sets_path, task='ICE', round_dir='x3'), '--chunk-size', '50')
+    assert res.returncode != 0
+    assert 'cameras' in res.stderr
+    assert not (tmp_path / 'data' / 'models').exists() or not any((tmp_path / 'data' / 'models').iterdir())

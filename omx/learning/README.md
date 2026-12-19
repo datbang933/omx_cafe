@@ -58,6 +58,23 @@ learning/.venv/bin/python learning/train.py pi05 --dataset <저장소 밖 폴더
     - `make_synthetic_dataset.py` 결과에는 분위수가 있다(LeRobot이 만든다).
 - 토크나이저 `google/paligemma-3b-pt-224`를 Hugging Face에서 받는다(`processor_pi05.py`). 처음 받을 때 접근 허락과 토큰이 필요할 수 있다.
 
+### 한 팔 내보내기·평가·관문
+
+- `export_cyclo.py`: 모델의 행동 차원(`config.json`의 `output_features.action.shape`)으로 가린다. 6이면 한 팔이고, 모델 카메라 키가 `sets.yaml`의 `cameras`와 맞아야 한다. 세트는 `--set` > 학습 데이터셋 이름(`train_config.json`의 `local/omx_<세트>`) > `sets.yaml`에 하나뿐인 세트 순으로 정한다. `--sets-file`도 받는다.
+- `offline_eval.py`: 데이터셋 `meta/info.json`으로 가린다(`train.py`와 같은 규칙, `--set`, `--sets-file`). 모델 행동 차원이 데이터셋과 다르면 멈춘다. 결과의 관절 이름은 `<세트>_joint1` … 이다.
+- `ui/server.py` 데이터셋 목록, `scripts/model_archive.py`(과제 `ICE`)도 한 팔 데이터셋을 받는다. 한 팔의 카메라 순서는 따지지 않고 `sets.yaml`의 카메라와 같은 이름인지만 본다.
+- 정책 명령 관문 `scripts/policy_gate.py`의 `PolicyGate(arms=(<세트>,), cameras=<sets.yaml 카메라>)`가 6차원 행동을 검사한다(범위 밖 `reject`/`clamp`, 이동량 상한, 시간 초과, 정지). `submit_vector`는 길이가 틀린 행동을 거부한다.
+  - **실제 실행 경로에는 아직 끼우지 않았다.** 한 팔 Cyclo 설정(`scripts/config_tool.py cyclo_config`)은 정책 행동을 바로 `/<세트>/leader/joint_trajectory`로 보낸다. 그 사이에 관문을 두려면 정책이 낼 새 토픽 이름이 필요하다. `docs/interfaces.md`에서 정한 뒤 `GateNode`와 `./omx`(지금은 두 세트일 때만 관문을 켬)를 고친다.
+
+시험용 한 팔 데이터셋으로 확인한 흐름(CPU, 2026-12-19):
+
+```bash
+learning/.venv/bin/python learning/train.py act --dataset <폴더>/omx_ice_synth --output <폴더>/act_ice \
+  --steps 10 --batch-size 2 --val-episodes 2 -- --policy.device=cpu --num_workers=0
+learning/.venv/bin/python learning/export_cyclo.py --model <폴더>/act_ice/checkpoints/last/pretrained_model --output <폴더>/act_ice_cyclo
+learning/.venv/bin/python learning/offline_eval.py --model <폴더>/act_ice_cyclo --dataset <폴더>/omx_ice_synth --device cpu --seed 0
+```
+
 ## 설치 (학습 PC 한 번)
 
 Cyclo의 LeRobot 실행부와 **같은 LeRobot 커밋**으로 학습해야 체크포인트를 그대로 읽는다. 지금 Cyclo `main`은 ROBOTIS fork `lerobot-cyclo`의 `83405ab`(0.6.1)을 쓴다. Cyclo를 올리면 `cyclo_intelligence/cyclo_brain/policy/lerobot/lerobot`의 커밋을 확인하고 같게 맞춘다.
@@ -161,7 +178,8 @@ preprocessing:
 
 ## 남은 확인
 
-- 한 팔: `offline_eval.py`, `export_cyclo.py`, `ui/server.py`의 데이터셋 검사, `scripts/model_archive.py`는 아직 양팔(12관절, `top`·`side`) 전용이다. 한 팔 모델을 평가·내보내기 전에 고친다(P4).
+- 한 팔 모델을 실제 팔로 보낼 때 관문을 어디에 끼울지(아래 「한 팔 내보내기·평가·관문」). 토픽 이름이 걸려 있어 `docs/interfaces.md`에서 먼저 정한다.
+- `scripts/model_archive.py`는 양팔 영상 순서를 `top`, `side`로 고정해 검사한다. 실제 Cyclo 변환 결과 `Task_1_towel_t1_*`는 `side`, `top` 순서라 보관 폴더를 만들지 못한다(2026-12-19 확인, P1b 전부터 그랬다).
 - Cyclo 변환 결과의 state/action 성분 이름이 `left_joint1` … 인지(실제 녹화 첫 에피소드, `PLAN.md` 3단계 6번)
 - 학습 해상도(Cyclo 녹화 영상 크기)에서 SmolVLA 배치와 속도, ACT와 SmolVLA의 실제 팔 성공률 비교(4단계)
 - Cyclo 안에서 내보낸 SmolVLA를 LOAD하고 `top`·`side` 매칭이 되는지(이 PC에는 Cyclo가 아직 없다)
