@@ -15,10 +15,11 @@ import time
 
 import yaml
 
+from config_tool import CAMERA_ROLES
+
 BOARDS = '/dev/serial/by-id/usb-ROBOTIS_OpenRB-150_*'
 CAMERAS = '/dev/v4l/by-id/*-video-index0'
 CAMERA_PATHS = '/dev/v4l/by-path/*-video-index0'
-CAMERA_ROLES = (('top', '위에서 내려다보는 카메라'), ('side', '옆에서 비스듬히 보는 카메라'))
 LEADER_IDS = range(1, 7)
 FOLLOWER_IDS = range(11, 17)
 POSITION = (132, 4)
@@ -195,14 +196,15 @@ def choose_cameras():
             sys.exit(f'카메라 번호는 1부터 {len(devices)} 사이여야 합니다.')
         device = devices[int(answer) - 1]
         if device in cameras.values():
-            sys.exit('한 카메라를 위와 옆에 함께 쓸 수 없습니다.')
+            used = next(n for n, d in cameras.items() if d == device)
+            sys.exit(f'한 카메라를 {used}와(과) {name}에 함께 쓸 수 없습니다.')
         cameras[name] = device
     return cameras
 
 
 def merge(old, sets, cameras):
-    """New sets and camera devices. A camera role left unanswered keeps its old entry;
-    data_dir and each camera's settings carry over from the old file."""
+    """New sets and camera devices. A camera role left unanswered keeps its old entry, and so
+    does a camera not in CAMERA_ROLES; data_dir and each camera's settings carry over."""
     data = {'sets': {name: {'leader_port': leader, 'follower_port': follower}
                      for name, (leader, follower) in sets.items()}}
     # leader_gripper_map is measured on the leader board, so it follows that board to its new set.
@@ -213,15 +215,19 @@ def merge(old, sets, cameras):
         if entry['leader_port'] in map_of:
             entry['leader_gripper_map'] = map_of[entry['leader_port']]
     old_cameras = old.get('cameras') if isinstance(old.get('cameras'), dict) else {}
+    roles = [name for name, _ in CAMERA_ROLES]
     merged = {}
-    for name, _ in CAMERA_ROLES:
+    for name in roles + [n for n in old_cameras if n not in roles]:
         entry = old_cameras.get(name)
         entry = {'device': entry} if isinstance(entry, str) else dict(entry) if isinstance(entry, dict) else None
         if name in cameras:
             settings = {k: v for k, v in (entry or {}).items() if k != 'device'}
             merged[name] = {'device': cameras[name], **settings}
         elif entry and entry.get('device'):
-            merged[name] = entry
+            # An entry not asked about stays, unless its device was just given to an asked role
+            # (an old camera1/camera2 file moving to the role names).
+            if name in roles or entry['device'] not in cameras.values():
+                merged[name] = entry
     if merged:
         data['cameras'] = merged
     if old.get('data_dir'):

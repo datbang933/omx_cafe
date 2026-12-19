@@ -24,7 +24,7 @@ cd omx-dual-arm
 
 `./omx setup`은 로봇 소프트웨어(`open_manipulator`)와 Cyclo Intelligence를 받고 두 컨테이너를 시작한다. 도중에 비밀번호를 물으면 입력한다. 내려받는 양이 많아 시간이 걸린다. RTX 50 시리즈처럼 Blackwell 세대 그래픽 카드가 있으면 `GPU_ARCH=blackwell`로 Cyclo 컨테이너를 만든다. 웹 화면에서 빌드하는 학습 모델 이미지가 이 값을 써야 그 카드에서 돈다. 터미널에서 모델 이미지를 빌드할 때도 `GPU_ARCH=blackwell ./docker/container.sh build-policy lerobot`처럼 같은 값을 준다.
 
-`./omx ports`는 어느 보드가 어느 팔인지 찾는다. 화면의 안내대로 한 세트씩 리더와 팔로워를 손으로 조금 움직이면 된다. 이어서 위에서 내려다보는 카메라(`top`)와 옆에서 비스듬히 보는 카메라(`side`)의 번호를 고른다. 번호 대신 Enter를 누르면 그 카메라는 지금 설정을 그대로 둔다. 결과는 `configs/sets.yaml`에 적힌다. 다시 실행해도 그 파일에 적어 둔 카메라 설정과 `data_dir`는 지우지 않는다. 정한 세트 이름은 팔에 라벨로 붙여 둔다. 케이블을 다른 PC에 옮겨 꽂거나 팔을 바꾸면 다시 실행한다.
+`./omx ports`는 어느 보드가 어느 팔인지 찾는다. 화면의 안내대로 한 세트씩 리더와 팔로워를 손으로 조금 움직이면 된다. 이어서 위에서 내려다보는 카메라(`top`)와 그리퍼에 달린 손목 카메라(`wrist`)의 번호를 고른다. 번호 대신 Enter를 누르면 그 카메라는 지금 설정을 그대로 둔다. 결과는 `configs/sets.yaml`에 적힌다. 다시 실행해도 그 파일에 적어 둔 카메라 설정, 묻지 않은 다른 카메라 항목, `data_dir`는 지우지 않는다. 묻는 카메라 목록은 `scripts/config_tool.py`의 `CAMERA_ROLES` 한 곳에 있다. 정한 세트 이름은 팔에 라벨로 붙여 둔다. 케이블을 다른 PC에 옮겨 꽂거나 팔을 바꾸면 다시 실행한다.
 
 ## 켜기
 
@@ -179,6 +179,8 @@ cd omx-dual-arm
 
 ### 두 팔을 한 정책으로 (omx_dual)
 
+주의: 양팔(`omx_dual`)·학습 경로(`scripts/dual_arm.py`, `policy_gate.py`, `model_archive.py`, `learning/`)는 아직 카메라 이름이 `top`/`side`로 고정되어 있다. 한 팔의 `top`/`wrist`와 맞지 않는다.
+
 세트 이름이 `left`, `right`이면 웹 화면에 두 팔을 한 로봇으로 묶은 `omx_dual`이 함께 등록된다. 상태와 행동은 각각 12개(왼팔 6개 다음 오른팔 6개)이고, 관절 이름은 `left_joint1` … `right_gripper_joint_1`이다. 관절 이름 중계(`scripts/dual_relay.py`)가 두 팔의 같은 이름을 팔별 이름으로 바꿔 `/omx_dual/<세트>/...`에 낸다.
 
 1. **녹화**: `./omx start`로 두 세트를 켜고 웹 화면에서 `omx_dual`을 고른다. 행동은 리더 목표(충돌 방지를 켰으면 충돌 방지에 들어가기 전의 값), 상태는 팔로워의 실제 값이다. 충돌 방지를 켰으면 충돌 방지 사건(`/collision_guard/events`)도, 그리고 중계 전의 원본 토픽도 에피소드에 함께 기록된다.
@@ -242,7 +244,7 @@ poses:
 | 리더 관절 상태 | `/left/leader/joint_states` |
 | 리더가 팔로워에 보내는 궤적 | `/left/leader/joint_trajectory` |
 | 충돌 방지를 거친 궤적(충돌 방지가 켜졌을 때 팔로워 입력) | `/left/arm_controller/joint_trajectory` |
-| 카메라 영상 | `/top/image_raw/compressed`, `/side/image_raw/compressed` |
+| 카메라 영상 (`sets.yaml`의 `cameras:` 이름) | `/top/image_raw/compressed`, `/wrist/image_raw/compressed` |
 | 팔로워 TF 프레임 접두어 | `left_` |
 | 리더 TF 프레임 접두어 | `left_leader_` |
 | 웹 화면의 로봇 종류 | `omx_left` |

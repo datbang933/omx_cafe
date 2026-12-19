@@ -13,6 +13,6 @@ sets:
 cameras:
   top:
     device: /dev/v4l/by-id/<top camera>-video-index0
-  side:
-    device: /dev/v4l/by-id/<side camera>-video-index0
+  wrist:
+    device: /dev/v4l/by-id/<wrist camera>-video-index0
 data_dir: <data folder outside the repository>

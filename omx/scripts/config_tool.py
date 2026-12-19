@@ -10,6 +10,10 @@ REPO = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 DEFAULT_FILE = os.path.join(REPO, 'configs', 'sets.yaml')
 GUARD_FILE = os.path.join(REPO, 'configs', 'guard.yaml')
 JOINTS = ['joint1', 'joint2', 'joint3', 'joint4', 'joint5', 'gripper_joint_1']
+# The cameras ./omx ports asks for, as (name in sets.yaml, description shown to the user).
+# One arm: one top camera and one wrist camera. Two arms will need one wrist name per set
+# (left_wrist, right_wrist); change only this list.
+CAMERA_ROLES = (('top', '위에서 내려다보는 카메라'), ('wrist', '그리퍼에 달린 손목 카메라'))
 
 
 def fail(message):
@@ -71,7 +75,7 @@ def cyclo_config(set_name, cameras):
             'topic': f'/{name}/image_raw/compressed',
             'msg_type': 'sensor_msgs/msg/CompressedImage',
         }
-        for name in (cameras or ['top', 'side'])
+        for name in (cameras or [name for name, _ in CAMERA_ROLES])
     }
     section = {
         'robot_name': f'OMX {set_name}',

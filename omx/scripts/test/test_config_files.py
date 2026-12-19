@@ -10,21 +10,21 @@ SCRIPTS = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, SCRIPTS)
 
 from config_tool import cyclo_config  # noqa: E402
-from identify_boards import camera_devices, merge, read_old, write  # noqa: E402
+from identify_boards import CAMERA_ROLES, camera_devices, merge, read_old, write  # noqa: E402
 
 SETS = {'left': ('/dev/l-leader', '/dev/l-follower'), 'right': ('/dev/r-leader', '/dev/r-follower')}
 
 
 class PortsRewrite(unittest.TestCase):
-    """TC-STA-015-01: ./omx ports keeps camera settings and data_dir and moves to top/side."""
+    """TC-STA-015-01: ./omx ports keeps camera settings and data_dir and moves to top/wrist."""
 
     def test_keeps_settings_and_data_dir(self):
         old = {'cameras': {'top': {'device': '/dev/old-top', 'fps': 30, 'controls': {'focus_automatic_continuous': 0}}},
                'data_dir': '/srv/omx-data'}
-        data = merge(old, SETS, {'top': '/dev/new-top', 'side': '/dev/new-side'})
+        data = merge(old, SETS, {'top': '/dev/new-top', 'wrist': '/dev/new-wrist'})
         self.assertEqual(data['cameras']['top'], {'device': '/dev/new-top', 'fps': 30,
                                                   'controls': {'focus_automatic_continuous': 0}})
-        self.assertEqual(data['cameras']['side'], {'device': '/dev/new-side'})
+        self.assertEqual(data['cameras']['wrist'], {'device': '/dev/new-wrist'})
         self.assertEqual(data['data_dir'], '/srv/omx-data')
         self.assertEqual(data['sets']['right'], {'leader_port': '/dev/r-leader', 'follower_port': '/dev/r-follower'})
 
@@ -38,17 +38,43 @@ class PortsRewrite(unittest.TestCase):
         self.assertNotIn('leader_gripper_map', data['sets']['left'])
 
     def test_old_numbered_cameras_are_replaced(self):
-        data = merge({'cameras': {'camera1': '/dev/a', 'camera2': '/dev/b'}}, SETS, {'top': '/dev/a', 'side': '/dev/b'})
-        self.assertEqual(list(data['cameras']), ['top', 'side'])
+        data = merge({'cameras': {'camera1': '/dev/a', 'camera2': '/dev/b'}}, SETS, {'top': '/dev/a', 'wrist': '/dev/b'})
+        self.assertEqual(list(data['cameras']), ['top', 'wrist'])
+
+    def test_same_camera_for_two_roles_names_both(self):
+        import identify_boards
+        from unittest import mock
+        with mock.patch.object(identify_boards, 'camera_devices', return_value=[('/dev/a', 'a'), ('/dev/b', 'b')]), \
+                mock.patch('builtins.input', side_effect=['1', '1']), mock.patch('builtins.print'):
+            with self.assertRaises(SystemExit) as raised:
+                identify_boards.choose_cameras()
+        self.assertEqual(str(raised.exception), '한 카메라를 top와(과) wrist에 함께 쓸 수 없습니다.')
+
+    def test_roles_are_top_and_wrist(self):
+        self.assertEqual([name for name, _ in CAMERA_ROLES], ['top', 'wrist'])
+
+    def test_unasked_cameras_are_kept(self):
+        old = {'cameras': {'top': {'device': '/dev/t', 'fps': 30}, 'wrist': {'device': '/dev/w', 'format': 'MJPG'},
+                           'extra': {'device': '/dev/x', 'fps': 15}}}
+        self.assertEqual(merge(old, SETS, {})['cameras'], old['cameras'])
+
+    def test_new_wrist_device_keeps_its_settings(self):
+        old = {'cameras': {'top': {'device': '/dev/t', 'fps': 30},
+                           'wrist': {'device': '/dev/w', 'format': 'MJPG', 'controls': {'exposure_auto': 1}},
+                           'extra': {'device': '/dev/x'}}}
+        cameras = merge(old, SETS, {'wrist': '/dev/w2'})['cameras']
+        self.assertEqual(cameras['wrist'], {'device': '/dev/w2', 'format': 'MJPG', 'controls': {'exposure_auto': 1}})
+        self.assertEqual(cameras['top'], old['cameras']['top'])
+        self.assertEqual(cameras['extra'], old['cameras']['extra'])
 
     def test_no_cameras(self):
         self.assertNotIn('cameras', merge({}, SETS, {}))
 
     def test_skipped_roles_keep_old_entries(self):
-        old = {'cameras': {'top': {'device': '/dev/t', 'controls': {'exposure_auto': 1}}, 'side': '/dev/s'}}
+        old = {'cameras': {'top': {'device': '/dev/t', 'controls': {'exposure_auto': 1}}, 'wrist': '/dev/w'}}
         self.assertEqual(merge(old, SETS, {})['cameras'],
-                         {'top': {'device': '/dev/t', 'controls': {'exposure_auto': 1}}, 'side': {'device': '/dev/s'}})
-        self.assertEqual(merge(old, SETS, {'side': '/dev/s2'})['cameras']['side'], {'device': '/dev/s2'})
+                         {'top': {'device': '/dev/t', 'controls': {'exposure_auto': 1}}, 'wrist': {'device': '/dev/w'}})
+        self.assertEqual(merge(old, SETS, {'wrist': '/dev/w2'})['cameras']['wrist'], {'device': '/dev/w2'})
 
     def test_unreadable_old_file_starts_fresh(self):
         with tempfile.TemporaryDirectory() as d:
@@ -86,12 +112,12 @@ class CamerasCommand(unittest.TestCase):
 
     def test_both_forms(self):
         content = ('sets:\n  left: {leader_port: a, follower_port: b}\n'
-                   'cameras:\n  top: {device: /dev/t, fps: 30}\n  side: /dev/s\n  spare: {fps: 30}\n')
-        self.assertEqual(self.cameras(content), ['top /dev/t', 'side /dev/s'])
+                   'cameras:\n  top: {device: /dev/t, fps: 30}\n  wrist: /dev/w\n  spare: {fps: 30}\n')
+        self.assertEqual(self.cameras(content), ['top /dev/t', 'wrist /dev/w'])
 
-    def test_cyclo_images_default_to_top_and_side(self):
+    def test_cyclo_images_default_to_top_and_wrist(self):
         images = cyclo_config('left', {})['orchestrator']['ros__parameters']['omx_left']['observation']['images']
-        self.assertEqual(list(images), ['top', 'side'])
+        self.assertEqual(list(images), ['top', 'wrist'])
 
 
 def run_tool(content, *args, files=None):
