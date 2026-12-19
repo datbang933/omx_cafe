@@ -683,9 +683,14 @@ def scan_datasets():
             if info.get('codebase_version') != 'v3.0':
                 problem = f'형식 {info.get("codebase_version")} (v3.0 필요)'
             else:
-                for key in (omx_lerobot.STATE_KEY, omx_lerobot.ACTION_KEY):
+                # 양팔(omx_dual, 12)과 한 팔(omx_<세트>, 6, configs/sets.yaml)을 train.py와 같은 규칙으로 가린다.
+                try:
+                    layout = omx_lerobot.dataset_layout(info)
+                except (OSError, ValueError) as exc:
+                    layout, problem = None, str(exc).splitlines()[0]
+                for key in (omx_lerobot.STATE_KEY, omx_lerobot.ACTION_KEY) if layout else ():
                     try:
-                        omx_lerobot.check_feature_names((feats.get(key) or {}).get('names') or [], key)
+                        omx_lerobot.check_feature_names((feats.get(key) or {}).get('names') or [], key, layout)
                     except ValueError as exc:
                         problem = str(exc).splitlines()[0]
                         break

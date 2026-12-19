@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
-"""Record and validate per-round OMX model archives under <data_dir>/models/<round>/."""
+"""Record and validate per-round OMX model archives under <data_dir>/models/<round>/.
+
+Two dataset layouts are accepted, told apart by the observation.state size:
+- omx_dual: 12 joints (DUAL_JOINTS order), cameras exactly top, side in that order.
+- one arm (omx_<set>): 6 joints, joint1..gripper_joint_1 (or <set>_joint1.. when the
+  dataset robot_type is omx_<set>), cameras = the cameras of configs/sets.yaml (any order).
+"""
 
 from __future__ import annotations
 
@@ -20,13 +26,16 @@ import yaml
 
 try:
     from camera import PIXEL_FORMATS, UNDECIDED, UNSUPPORTED
-    from dual_arm import CAMERAS, DUAL_JOINTS
+    from dual_arm import CAMERAS, DUAL_JOINTS, JOINTS
 except ImportError:  # pragma: no cover - package import fallback
     from scripts.camera import PIXEL_FORMATS, UNDECIDED, UNSUPPORTED
-    from scripts.dual_arm import CAMERAS, DUAL_JOINTS
+    from scripts.dual_arm import CAMERAS, DUAL_JOINTS, JOINTS
 
 MANIFEST_NAME = 'manifest.yaml'
-TASKS: tuple[str, ...] = ('T1', 'T2')
+# T1, T2: omx_dual towel folding. ICE: one arm, ice into the cup (learning/omx_lerobot.py TASKS).
+TASKS: tuple[str, ...] = ('T1', 'T2', 'ICE')
+SINGLE_ARM_TASKS: frozenset[str] = frozenset(('ICE',))
+DUAL_ROBOT_TYPE = 'omx_dual'
 REQUIRED_MANIFEST_KEYS: tuple[str, ...] = (
     'model',
     'round',
@@ -60,6 +69,53 @@ REQUIRED_EPISODE_KEYS: tuple[str, ...] = ('dataset_name', 'train', 'val')
 
 _CHANNEL_AXIS_NAMES = frozenset(('channels', 'channel', 'rgb'))
 _DRIVE_PATH_RE = re.compile(r'^[A-Za-z]:')
+
+
+@dataclass(frozen=True)
+class ArchiveLayout:
+    """What a dataset of one robot type holds: accepted joint name lists and camera order."""
+
+    robot_type: str
+    # Accepted state/action name lists. The first is the canonical one used in messages.
+    accepted_joints: tuple[tuple[str, ...], ...]
+    # omx_dual: exactly these cameras in this order. One arm: None, the cameras come from sets.yaml.
+    cameras: tuple[str, ...] | None
+
+    @property
+    def dim(self) -> int:
+        return len(self.accepted_joints[0])
+
+    @property
+    def single(self) -> bool:
+        return self.cameras is None
+
+
+DUAL_LAYOUT = ArchiveLayout(DUAL_ROBOT_TYPE, (tuple(DUAL_JOINTS),), tuple(CAMERAS))
+
+
+def single_arm_layout(robot_type: str = '') -> ArchiveLayout:
+    """One-arm layout. With robot_type omx_<set>, <set>_joint1.. names are accepted too."""
+    accepted = [tuple(JOINTS)]
+    set_name = robot_type[len('omx_'):] if robot_type.startswith('omx_') else ''
+    if set_name and set_name != 'dual':
+        accepted.append(tuple(f'{set_name}_{j}' for j in JOINTS))
+    return ArchiveLayout(robot_type or 'omx_<set>', tuple(accepted), None)
+
+
+def layout_for(joint_count: int, robot_type: str = '') -> ArchiveLayout:
+    """6 joints (and not omx_dual): one arm. Anything else is checked as omx_dual, as before."""
+    if joint_count == len(JOINTS) and robot_type != DUAL_ROBOT_TYPE:
+        return single_arm_layout(robot_type)
+    return DUAL_LAYOUT
+
+
+def _task_layout_error(task: Any, layout: ArchiveLayout) -> str | None:
+    if task not in TASKS:
+        return None
+    if (task in SINGLE_ARM_TASKS) != layout.single:
+        kind = '한 팔' if task in SINGLE_ARM_TASKS else '양팔'
+        return f'과제 {task}는 {kind} 과제인데 데이터셋은 {layout.robot_type}({layout.dim}관절)입니다'
+    return None
 
 
 @dataclass(frozen=True)
@@ -263,13 +319,25 @@ def _extract_image_dimensions(feature_key: str, feature: Mapping[str, Any]) -> t
 def parse_dataset_info(
     info_path: Path,
 ) -> tuple[list[str], list[str], list[dict[str, Any]], int | None]:
-    """Parse meta/info.json and verify canonical 12-DOF names and (top, side) image order."""
+    """Parse meta/info.json: omx_dual 12 joints + (top, side), or one arm 6 joints (see module doc)."""
+    return parse_dataset_info_layout(info_path)[:4]
+
+
+def parse_dataset_info_layout(
+    info_path: Path,
+) -> tuple[list[str], list[str], list[dict[str, Any]], int | None, ArchiveLayout]:
+    """parse_dataset_info and the layout it was checked against."""
     data = _load_json_dict(info_path, 'dataset info.json')
     features = data.get('features')
     if not isinstance(features, dict):
         raise ValueError('info.json에 features 객체가 없습니다.')
 
-    expected_joints = list(DUAL_JOINTS)
+    state_feat = features.get('observation.state')
+    state_names = state_feat.get('names') if isinstance(state_feat, dict) else None
+    layout = layout_for(len(state_names) if isinstance(state_names, list) else 0,
+                        str(data.get('robot_type') or ''))
+    expected_joints = list(layout.accepted_joints[0])
+    accepted = [list(a) for a in layout.accepted_joints]
     extracted_joints: dict[str, list[str]] = {}
     for key in REQUIRED_STATS_FEATURES:
         feat = features.get(key)
@@ -282,7 +350,9 @@ def parse_dataset_info(
         if shape is not None:
             if not isinstance(shape, list) or len(shape) != 1 or not _is_pos_int(shape[0]) or shape[0] != len(expected_joints):
                 raise ValueError(f'info.json의 {key}.shape는 [{len(expected_joints)}]여야 합니다: {shape!r}')
-        if names != expected_joints:
+        if names not in accepted:
+            if layout.single:
+                raise ValueError(f'info.json의 {key}.names가 한 팔 6개 관절 순서({expected_joints})와 다릅니다: {names!r}')
             raise ValueError(
                 f'info.json의 {key}.names가 SPEC-300 3절 12개 관절 순서와 다릅니다: {names!r}'
             )
@@ -315,7 +385,10 @@ def parse_dataset_info(
             }
         )
 
-    if seen_cams != list(CAMERAS):
+    if layout.single:
+        if not seen_cams:
+            raise ValueError('info.json에 카메라 영상이 없습니다.')
+    elif seen_cams != list(CAMERAS):
         raise ValueError(
             f'info.json의 영상 순서가 SPEC-300 3절과 다릅니다: 기대 {list(CAMERAS)}, 실제 {seen_cams}'
         )
@@ -327,7 +400,7 @@ def parse_dataset_info(
             raise ValueError(f'info.json의 total_episodes는 0 이상 정수여야 합니다: {raw_total!r}')
         total_episodes = int(raw_total)
 
-    return extracted_joints['observation.state'], extracted_joints['action'], images, total_episodes
+    return extracted_joints['observation.state'], extracted_joints['action'], images, total_episodes, layout
 
 
 def validate_stats_file(stats_path: Path, expected_dim: int = 12) -> list[tuple[str, str]]:
@@ -462,8 +535,15 @@ def _validate_camera_entry(
     return sanitized
 
 
-def load_cameras_from_sets(sets_path: Path) -> tuple[dict[str, dict[str, Any]], str | None]:
-    """Load and sanitize top/side camera settings (without device paths) from sets.yaml."""
+def load_cameras_from_sets(
+    sets_path: Path,
+    cameras: Sequence[str] = CAMERAS,
+) -> tuple[dict[str, dict[str, Any]], str | None]:
+    """Load and sanitize the camera settings (without device paths) from sets.yaml.
+
+    cameras: the camera names the dataset has (omx_dual: top, side). sets.yaml must have exactly these.
+    """
+    cameras = list(cameras)
     if not sets_path.is_file():
         raise ValueError(f'sets.yaml 파일을 찾을 수 없습니다: {sets_path}')
     try:
@@ -482,14 +562,14 @@ def load_cameras_from_sets(sets_path: Path) -> tuple[dict[str, dict[str, Any]], 
     cameras_raw = raw.get('cameras')
     if not isinstance(cameras_raw, Mapping):
         raise ValueError('sets.yaml에 cameras 매핑이 없습니다.')
-    if set(cameras_raw.keys()) != set(CAMERAS):
+    if set(cameras_raw.keys()) != set(cameras):
         raise ValueError(
-            f'sets.yaml의 cameras 키는 정확히 {list(CAMERAS)}여야 합니다: {list(cameras_raw.keys())!r}'
+            f'sets.yaml의 cameras 키는 정확히 {cameras}여야 합니다: {list(cameras_raw.keys())!r}'
         )
 
     sanitized = {
         cam_name: _validate_camera_entry(cam_name, cameras_raw[cam_name], allow_device=True)
-        for cam_name in CAMERAS
+        for cam_name in cameras
     }
     return sanitized, data_dir_val
 
@@ -651,7 +731,15 @@ def create_round(
     task_ver = _require_decided_str(task_def_ver, 'task_def_ver')
     ds_name = _require_decided_str(dataset_name, 'dataset_name')
 
-    cameras, data_dir_from_sets = load_cameras_from_sets(sets_path)
+    info_path = meta_dir / 'info.json'
+    stats_path = meta_dir / 'stats.json'
+    state_joints, action_joints, images, total_episodes, layout = parse_dataset_info_layout(info_path)
+    task_error = _task_layout_error(task, layout)
+    if task_error:
+        raise ValueError(task_error)
+
+    camera_names = list(layout.cameras) if layout.cameras is not None else [img['name'] for img in images]
+    cameras, data_dir_from_sets = load_cameras_from_sets(sets_path, camera_names)
     if data_dir is not None:
         resolved_data_dir = Path(_require_decided_str(str(data_dir), 'data_dir'))
     elif data_dir_from_sets is not None:
@@ -667,11 +755,7 @@ def create_round(
     if target_dir.exists():
         raise FileExistsError(f'이미 존재하는 라운드 폴더입니다: {target_dir}')
 
-    info_path = meta_dir / 'info.json'
-    stats_path = meta_dir / 'stats.json'
-    state_joints, action_joints, images, total_episodes = parse_dataset_info(info_path)
-
-    stats_errors = validate_stats_file(stats_path, expected_dim=len(DUAL_JOINTS))
+    stats_errors = validate_stats_file(stats_path, expected_dim=layout.dim)
     if stats_errors:
         detail = '; '.join(f'{field}: {reason}' for field, reason in stats_errors)
         raise ValueError(f'정규화 통계 파일이 올바르지 않습니다: {detail}')
@@ -758,8 +842,13 @@ def _check_manifest_images(
     images: Any,
     label: str,
     errors: list[ArchiveError],
+    layout: ArchiveLayout = DUAL_LAYOUT,
 ) -> list[dict[str, Any]] | None:
-    if not isinstance(images, list) or len(images) != len(CAMERAS):
+    if layout.single:
+        if not isinstance(images, list) or not images:
+            errors.append(ArchiveError(label, 'images', '카메라가 하나 이상인 목록이어야 합니다'))
+            return None
+    elif not isinstance(images, list) or len(images) != len(CAMERAS):
         errors.append(
             ArchiveError(label, 'images', f'정확히 {len(CAMERAS)}개 카메라(top, side) 목록이어야 합니다')
         )
@@ -818,7 +907,11 @@ def _check_manifest_images(
                     'channels': int(item['channels']),
                 }
             )
-    if len(names_in_order) == len(CAMERAS) and names_in_order != list(CAMERAS):
+    if layout.single:
+        if len(set(names_in_order)) != len(names_in_order):
+            errors.append(ArchiveError(label, 'images', f'카메라 이름이 겹칩니다: {names_in_order}'))
+            valid = False
+    elif len(names_in_order) == len(CAMERAS) and names_in_order != list(CAMERAS):
         errors.append(
             ArchiveError(
                 label,
@@ -870,6 +963,10 @@ def check_round(round_dir: Path, *, round_label: str | None = None) -> list[Arch
     if 'task' in manifest and manifest['task'] not in TASKS:
         errors.append(ArchiveError(label, 'task', f'{TASKS} 중 하나여야 합니다'))
 
+    # omx_dual or one arm: from the archived dataset info, else from the manifest joint count.
+    joints_raw = manifest.get('state_joints')
+    layout = layout_for(len(joints_raw) if isinstance(joints_raw, list) else 0)
+
     resolved_model_dir: Path | None = None
     if 'model_dir' in manifest:
         path, path_err = _validate_rel_path(manifest['model_dir'], round_dir)
@@ -882,7 +979,7 @@ def check_round(round_dir: Path, *, round_label: str | None = None) -> list[Arch
         else:
             resolved_model_dir = path
 
-    info_parsed: tuple[list[str], list[str], list[dict[str, Any]], int | None] | None = None
+    info_parsed: tuple[list[str], list[str], list[dict[str, Any]], int | None, ArchiveLayout] | None = None
     if 'dataset_info' in manifest:
         path, path_err = _validate_rel_path(manifest['dataset_info'], round_dir)
         if path_err is not None:
@@ -891,9 +988,20 @@ def check_round(round_dir: Path, *, round_label: str | None = None) -> list[Arch
             errors.append(ArchiveError(label, 'dataset_info', f'파일이 없습니다: {manifest["dataset_info"]}'))
         elif path is not None:
             try:
-                info_parsed = parse_dataset_info(path)
+                info_parsed = parse_dataset_info_layout(path)
             except ValueError as exc:
                 errors.append(ArchiveError(label, 'dataset_info', str(exc)))
+            else:
+                if info_parsed[4].robot_type != layout.robot_type and info_parsed[4].dim == layout.dim:
+                    layout = info_parsed[4]  # one arm: the set name for <set>_joint1 names
+                elif info_parsed[4].dim != layout.dim:
+                    errors.append(ArchiveError(
+                        label, 'dataset_info',
+                        f'관절 수({info_parsed[4].dim})가 manifest state_joints({layout.dim})와 다릅니다'))
+
+    task_error = _task_layout_error(manifest.get('task'), layout)
+    if task_error:
+        errors.append(ArchiveError(label, 'task', task_error))
 
     if 'normalization_stats' in manifest:
         path, path_err = _validate_rel_path(manifest['normalization_stats'], round_dir)
@@ -904,31 +1012,32 @@ def check_round(round_dir: Path, *, round_label: str | None = None) -> list[Arch
                 ArchiveError(label, 'normalization_stats', f'파일이 없습니다: {manifest["normalization_stats"]}')
             )
         elif path is not None:
-            for field, reason in validate_stats_file(path, expected_dim=len(DUAL_JOINTS)):
+            for field, reason in validate_stats_file(path, expected_dim=layout.dim):
                 errors.append(ArchiveError(label, field, reason))
 
-    expected_joints = list(DUAL_JOINTS)
+    accepted_joints = [list(a) for a in layout.accepted_joints]
     for joint_key in ('state_joints', 'action_joints'):
-        if joint_key in manifest and manifest[joint_key] != expected_joints:
+        if joint_key in manifest and manifest[joint_key] not in accepted_joints:
             errors.append(
                 ArchiveError(
                     label,
                     joint_key,
+                    f'한 팔 6개 관절 이름·순서({accepted_joints[0]})와 다릅니다' if layout.single else
                     'SPEC-300 3절의 12개 관절 이름·순서(left 6개 다음 right 6개)와 다릅니다',
                 )
             )
 
     parsed_images = (
-        _check_manifest_images(manifest['images'], label, errors)
+        _check_manifest_images(manifest['images'], label, errors, layout)
         if 'images' in manifest
         else None
     )
 
     if info_parsed is not None:
-        info_state, info_action, info_images, total_episodes = info_parsed
-        if manifest.get('state_joints') == expected_joints and info_state != manifest.get('state_joints'):
+        info_state, info_action, info_images, total_episodes, _ = info_parsed
+        if manifest.get('state_joints') in accepted_joints and info_state != manifest.get('state_joints'):
             errors.append(ArchiveError(label, 'state_joints', 'dataset_info의 observation.state.names와 다릅니다'))
-        if manifest.get('action_joints') == expected_joints and info_action != manifest.get('action_joints'):
+        if manifest.get('action_joints') in accepted_joints and info_action != manifest.get('action_joints'):
             errors.append(ArchiveError(label, 'action_joints', 'dataset_info의 action.names와 다릅니다'))
         if parsed_images is not None and parsed_images != info_images:
             errors.append(ArchiveError(label, 'images', 'dataset_info의 영상 이름·순서·크기와 다릅니다'))
@@ -943,18 +1052,24 @@ def check_round(round_dir: Path, *, round_label: str | None = None) -> list[Arch
 
     if 'cameras' in manifest:
         cameras = manifest['cameras']
+        if layout.cameras is not None:
+            expected_cams = list(layout.cameras)
+        elif parsed_images is not None:
+            expected_cams = [img['name'] for img in parsed_images]
+        else:
+            expected_cams = None   # images already reported
         if not isinstance(cameras, Mapping):
             errors.append(ArchiveError(label, 'cameras', '매핑이어야 합니다'))
-        elif set(cameras.keys()) != set(CAMERAS):
+        elif expected_cams is not None and set(cameras.keys()) != set(expected_cams):
             errors.append(
                 ArchiveError(
                     label,
                     'cameras',
-                    f'카메라 키는 정확히 {list(CAMERAS)}여야 합니다 (실제 {list(cameras.keys())!r})',
+                    f'카메라 키는 정확히 {expected_cams}여야 합니다 (실제 {list(cameras.keys())!r})',
                 )
             )
-        else:
-            for cam_name in CAMERAS:
+        elif expected_cams is not None:
+            for cam_name in expected_cams:
                 try:
                     _validate_camera_entry(cam_name, cameras[cam_name], allow_device=False)
                 except ValueError as exc:
@@ -1167,7 +1282,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_create.add_argument('--sets', required=True, help='configs/sets.yaml 경로')
     p_create.add_argument('--model', required=True, help='모델 이름 (eval/models.csv의 model)')
     p_create.add_argument('--round', required=True, type=int, help='라운드 번호 (1 이상 정수)')
-    p_create.add_argument('--task', required=True, choices=TASKS, help='과제 (T1 또는 T2)')
+    p_create.add_argument('--task', required=True, choices=TASKS,
+                          help='과제 (양팔 T1, T2 / 한 팔 ICE). 데이터셋의 팔 구성과 맞아야 한다')
     p_create.add_argument('--task-def-ver', required=True, help='과제 정의서 버전')
     p_create.add_argument('--dataset-name', required=True, help='데이터셋 이름')
     p_create.add_argument('--train-episodes', required=True, help='학습 에피소드 번호 목록 (예: 0-39)')

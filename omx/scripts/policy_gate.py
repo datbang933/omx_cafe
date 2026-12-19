@@ -4,6 +4,13 @@
 PolicyGate, StepPairer and load_config are pure and unit tested. GateNode wires
 them to ROS; it runs in the Cyclo Intelligence container, which has the
 interfaces package of the /policy/inference_command service.
+
+PolicyGate takes the arms and cameras it guards (default: the omx_dual left, right
+and top, side). With one arm (arms=(<set>,), cameras from configs/sets.yaml) it
+checks a 6-DOF step the same way: limits (reject or clamp), max_step, timeouts,
+stop. GateNode is still wired for omx_dual only: in the one-arm Cyclo setup the
+policy publishes straight to /<set>/leader/joint_trajectory, and putting the gate
+in between needs a new topic name (docs/interfaces.md, not decided).
 """
 
 from __future__ import annotations
@@ -103,20 +110,56 @@ def _positive_float(value: Any, label: str) -> float:
     return num
 
 
+def _check_arms(arms: Sequence[str]) -> tuple[str, ...]:
+    """Arm (set) names the gate guards: one or more distinct, non-empty names."""
+    if isinstance(arms, (str, bytes)) or not isinstance(arms, Sequence) or not arms:
+        raise ValueError(f'팔 이름 목록이 올바르지 않습니다: {arms!r}')
+    out = tuple(arms)
+    if any(not isinstance(a, str) or not a or a in JOINTS for a in out) or len(set(out)) != len(out):
+        raise ValueError(f'팔 이름 목록이 올바르지 않습니다: {arms!r}')
+    return out
+
+
+def _order_values(arm: str, names: Sequence[str], positions: Sequence[Any]) -> list[float]:
+    """order_arm_values for any set name: <arm>_joint1 style names are stripped first.
+
+    dual_arm.order_arm_values only knows the omx_dual arms (left, right); a one-arm
+    set may have another name in configs/sets.yaml.
+    """
+    if arm in ARMS:
+        return order_arm_values(names, positions, arm=arm)
+    if not isinstance(names, (str, bytes)) and isinstance(names, Sequence):
+        prefix = f'{arm}_'
+        names = [n[len(prefix):] if isinstance(n, str) and n.startswith(prefix) else n for n in names]
+    return order_arm_values(names, positions)
+
+
+def _arm_output_names(arm: str, prefixed: bool) -> tuple[str, ...]:
+    if not prefixed:
+        return JOINTS
+    return prefixed_joints(arm) if arm in ARMS else tuple(f'{arm}_{j}' for j in JOINTS)
+
+
 def normalize_joint_limits(
     joint_limits: Mapping[str, Any],
+    arms: Sequence[str] = ARMS,
 ) -> dict[str, list[tuple[float, float]]]:
-    """Normalize per-joint (min, max) rad bounds for both arms without inventing defaults."""
+    """Normalize per-joint (min, max) rad bounds for every arm without inventing defaults.
+
+    joint_limits is either one joint mapping used for every arm, or one joint mapping per arm
+    keyed exactly by the arm names.
+    """
+    arms = _check_arms(arms)
     if not isinstance(joint_limits, Mapping) or not joint_limits:
         raise ValueError('joint_limits는 비어 있지 않은 매핑이어야 합니다.')
 
-    if set(joint_limits.keys()) == set(ARMS):
-        per_arm = {arm: joint_limits[arm] for arm in ARMS}
+    if set(joint_limits.keys()) == set(arms):
+        per_arm = {arm: joint_limits[arm] for arm in arms}
     else:
-        per_arm = {arm: joint_limits for arm in ARMS}
+        per_arm = {arm: joint_limits for arm in arms}
 
     normalized: dict[str, list[tuple[float, float]]] = {}
-    for arm in ARMS:
+    for arm in arms:
         mapping = per_arm[arm]
         if not isinstance(mapping, Mapping):
             raise ValueError(f'{arm} 관절 한도가 매핑이 아닙니다.')
@@ -140,18 +183,19 @@ def normalize_joint_limits(
     return normalized
 
 
-def normalize_max_step(max_step: Mapping[str, Any]) -> dict[str, list[float]]:
-    """Normalize per-joint rad/step limits for both arms without inventing defaults."""
+def normalize_max_step(max_step: Mapping[str, Any], arms: Sequence[str] = ARMS) -> dict[str, list[float]]:
+    """Normalize per-joint rad/step limits for every arm without inventing defaults."""
+    arms = _check_arms(arms)
     if not isinstance(max_step, Mapping) or not max_step:
         raise ValueError('max_step은 비어 있지 않은 매핑이어야 합니다.')
 
-    if set(max_step.keys()) == set(ARMS):
-        per_arm = {arm: max_step[arm] for arm in ARMS}
+    if set(max_step.keys()) == set(arms):
+        per_arm = {arm: max_step[arm] for arm in arms}
     else:
-        per_arm = {arm: max_step for arm in ARMS}
+        per_arm = {arm: max_step for arm in arms}
 
     normalized: dict[str, list[float]] = {}
-    for arm in ARMS:
+    for arm in arms:
         mapping = per_arm[arm]
         if not isinstance(mapping, Mapping):
             raise ValueError(f'{arm} 이동량 상한이 매핑이 아닙니다.')
@@ -190,20 +234,33 @@ def validate_step(
     rejecting the step (out_of_range: clamp in configs/dual_arm.yaml). Missing
     joints and non-finite values are rejected either way.
     """
-    if left is None or right is None:
-        missing = [arm for arm, bundle in (('left', left), ('right', right)) if bundle is None]
-        return None, f'양팔 목표 중 누락된 묶음이 있습니다: {", ".join(missing)}'
+    return validate_bundles({'left': left, 'right': right}, joint_limits, ARMS, clamp=clamp)
 
-    bundles = {'left': left, 'right': right}
+
+def validate_bundles(
+    bundles: Mapping[str, tuple[Sequence[str], Sequence[Any]] | None],
+    joint_limits: Mapping[str, Sequence[tuple[float, float]]],
+    arms: Sequence[str] = ARMS,
+    clamp: bool = False,
+) -> tuple[dict[str, list[float]] | None, str | None]:
+    """validate_step for any arm list: one (names, values) bundle per arm in arms."""
+    missing = [arm for arm in arms if bundles.get(arm) is None]
+    if missing:
+        what = '양팔 목표' if len(arms) > 1 else '팔 목표'
+        return None, f'{what} 중 누락된 묶음이 있습니다: {", ".join(missing)}'
+    extra = [arm for arm in bundles if arm not in arms]
+    if extra:
+        return None, f'관문이 맡지 않은 팔의 목표입니다: {", ".join(map(str, extra))}'
+
     parsed: dict[str, list[float]] = {}
 
-    for arm in ARMS:
+    for arm in arms:
         bundle = bundles[arm]
         if not isinstance(bundle, tuple) or len(bundle) != 2:
             return None, f'{arm} 목표는 (관절 이름, 값) 쌍이어야 합니다.'
         names, positions = bundle
         try:
-            ordered = order_arm_values(names, positions, arm=arm)
+            ordered = _order_values(arm, names, positions)
         except ValueError as exc:
             return None, f'{arm} 목표 오류: {exc}'
 
@@ -227,9 +284,9 @@ def clamp_step(
     reference: Mapping[str, Sequence[float]],
     max_step: Mapping[str, Sequence[float]],
 ) -> dict[str, list[float]]:
-    """Clamp per-joint target deltas from reference within max_step."""
+    """Clamp per-joint target deltas from reference within max_step (every arm in targets)."""
     clamped: dict[str, list[float]] = {}
-    for arm in ARMS:
+    for arm in targets:
         arm_targets = targets[arm]
         arm_ref = reference[arm]
         arm_limits = max_step[arm]
@@ -325,7 +382,11 @@ def parse_motor_status_json(payload: str) -> tuple[bool, str | None]:
 
 
 class PolicyGate:
-    """Pure state machine for dual-arm policy command validation, clamping, and halt."""
+    """Pure state machine for policy command validation, clamping, and halt.
+
+    arms and cameras default to omx_dual (left, right; top, side). For one arm give
+    arms=(<set>,) and the cameras of configs/sets.yaml: a step is then one 6-DOF bundle.
+    """
 
     def __init__(
         self,
@@ -337,12 +398,19 @@ class PolicyGate:
         monitor_timeout_s: float,
         output_prefixed: bool = False,
         out_of_range: str = 'reject',
+        arms: Sequence[str] = ARMS,
+        cameras: Sequence[str] = CAMERAS,
     ) -> None:
+        self.arms = _check_arms(arms)
+        if isinstance(cameras, (str, bytes)) or not isinstance(cameras, Sequence) or not cameras \
+                or any(not isinstance(c, str) or not c for c in cameras) or len(set(cameras)) != len(cameras):
+            raise ValueError(f'카메라 이름 목록이 올바르지 않습니다: {cameras!r}')
+        self.cameras = tuple(cameras)
         if out_of_range not in OUT_OF_RANGE:
             raise ValueError(f'out_of_range는 {", ".join(OUT_OF_RANGE)} 중 하나여야 합니다: {out_of_range!r}')
         self.out_of_range = out_of_range
-        self.joint_limits = normalize_joint_limits(joint_limits)
-        self.max_step = normalize_max_step(max_step)
+        self.joint_limits = normalize_joint_limits(joint_limits, self.arms)
+        self.max_step = normalize_max_step(max_step, self.arms)
         self.state_timeout_s = _positive_float(state_timeout_s, 'state_timeout_s')
         self.image_timeout_s = _positive_float(image_timeout_s, 'image_timeout_s')
         self.monitor_timeout_s = _positive_float(monitor_timeout_s, 'monitor_timeout_s')
@@ -354,23 +422,23 @@ class PolicyGate:
         self.trial_failed = False
         self.trial_start_time: float | None = None
 
-        self.current_pose: dict[str, list[float] | None] = {arm: None for arm in ARMS}
+        self.current_pose: dict[str, list[float] | None] = {arm: None for arm in self.arms}
         self.prev_target: dict[str, list[float]] | None = None
-        self.last_state_time: dict[str, float | None] = {arm: None for arm in ARMS}
-        self.last_image_time: dict[str, float | None] = {cam: None for cam in CAMERAS}
+        self.last_state_time: dict[str, float | None] = {arm: None for arm in self.arms}
+        self.last_image_time: dict[str, float | None] = {cam: None for cam in self.cameras}
         self.last_motor_status_time: float | None = None
         self.motor_alarm_active = False
 
         self.trial_events: list[dict[str, Any]] = []
         self._pending: collections.deque[
-            tuple[tuple[Sequence[str], Sequence[Any]] | None, tuple[Sequence[str], Sequence[Any]] | None]
+            dict[str, tuple[Sequence[str], Sequence[Any]] | None]
         ] = collections.deque()
 
         self._stop_action_emitted = False
         self.stop_service_ok: bool | None = None
         self.stop_service_detail: str | None = None
-        self.arm_stop_ok: dict[str, bool | None] = {arm: None for arm in ARMS}
-        self.arm_stop_detail: dict[str, str | None] = {arm: None for arm in ARMS}
+        self.arm_stop_ok: dict[str, bool | None] = {arm: None for arm in self.arms}
+        self.arm_stop_detail: dict[str, str | None] = {arm: None for arm in self.arms}
 
     @property
     def pending_count(self) -> int:
@@ -378,13 +446,13 @@ class PolicyGate:
         return len(self._pending)
 
     def _output_names(self, arm: str) -> tuple[str, ...]:
-        return prefixed_joints(arm) if self.output_prefixed else JOINTS
+        return _arm_output_names(arm, self.output_prefixed)
 
     def stop_confirmed(self) -> bool:
-        """True only when STOP service and both arms' stop/hold checks succeeded."""
+        """True only when STOP service and every arm's stop/hold checks succeeded."""
         return (
             self.stop_service_ok is True
-            and all(self.arm_stop_ok[arm] is True for arm in ARMS)
+            and all(self.arm_stop_ok[arm] is True for arm in self.arms)
         )
 
     def unconfirmed_reasons(self) -> list[str]:
@@ -394,7 +462,7 @@ class PolicyGate:
             detail = f' ({self.stop_service_detail})' if self.stop_service_detail else ''
             state = '실패' if self.stop_service_ok is False else '미확인'
             reasons.append(f'{INFERENCE_COMMAND_SERVICE} STOP {state}{detail}')
-        for arm in ARMS:
+        for arm in self.arms:
             if self.arm_stop_ok[arm] is not True:
                 detail = f' ({self.arm_stop_detail[arm]})' if self.arm_stop_detail[arm] else ''
                 state = '실패' if self.arm_stop_ok[arm] is False else '미확인'
@@ -410,8 +478,8 @@ class PolicyGate:
         self._stop_action_emitted = False
         self.stop_service_ok = None
         self.stop_service_detail = None
-        self.arm_stop_ok = {arm: None for arm in ARMS}
-        self.arm_stop_detail = {arm: None for arm in ARMS}
+        self.arm_stop_ok = {arm: None for arm in self.arms}
+        self.arm_stop_detail = {arm: None for arm in self.arms}
 
     def start_trial(self, now: float) -> None:
         """Start a new inference trial, requiring fresh current poses and inputs."""
@@ -426,10 +494,10 @@ class PolicyGate:
         self.trial_failed = False
         self.trial_start_time = now_f
 
-        self.current_pose = {arm: None for arm in ARMS}
+        self.current_pose = {arm: None for arm in self.arms}
         self.prev_target = None
-        self.last_state_time = {arm: None for arm in ARMS}
-        self.last_image_time = {cam: None for cam in CAMERAS}
+        self.last_state_time = {arm: None for arm in self.arms}
+        self.last_image_time = {cam: None for cam in self.cameras}
         self.last_motor_status_time = None
         self.motor_alarm_active = False
 
@@ -439,8 +507,8 @@ class PolicyGate:
         self._stop_action_emitted = False
         self.stop_service_ok = None
         self.stop_service_detail = None
-        self.arm_stop_ok = {arm: None for arm in ARMS}
-        self.arm_stop_detail = {arm: None for arm in ARMS}
+        self.arm_stop_ok = {arm: None for arm in self.arms}
+        self.arm_stop_detail = {arm: None for arm in self.arms}
 
     def _trigger_stop(self, reason: str) -> StopAction | None:
         if not self.active:
@@ -457,7 +525,7 @@ class PolicyGate:
         self._stop_action_emitted = True
 
         hold_targets: dict[str, tuple[tuple[str, ...], list[float]] | None] = {}
-        for arm in ARMS:
+        for arm in self.arms:
             pose = self.current_pose[arm]
             hold_targets[arm] = (self._output_names(arm), list(pose)) if pose is not None else None
 
@@ -479,11 +547,11 @@ class PolicyGate:
         now: float,
     ) -> bool:
         """Record a valid current pose for arm; invalid states are ignored."""
-        if arm not in ARMS:
+        if arm not in self.arms:
             raise ValueError(f'알 수 없는 팔 이름입니다: {arm!r}')
         now_f = _finite_float(now, 'now')
         try:
-            ordered = order_arm_values(names, positions, arm=arm)
+            ordered = _order_values(arm, names, positions)
         except ValueError:
             return False
         self.current_pose[arm] = ordered
@@ -491,8 +559,8 @@ class PolicyGate:
         return True
 
     def update_image(self, camera: str, now: float) -> None:
-        """Record receipt of a fresh frame timestamp for top or side camera."""
-        if camera not in CAMERAS:
+        """Record receipt of a fresh frame timestamp for one of the gate's cameras."""
+        if camera not in self.cameras:
             raise ValueError(f'알 수 없는 카메라 이름입니다: {camera!r}')
         now_f = _finite_float(now, 'now')
         self.last_image_time[camera] = now_f
@@ -553,10 +621,14 @@ class PolicyGate:
         left: tuple[Sequence[str], Sequence[Any]] | None,
         right: tuple[Sequence[str], Sequence[Any]] | None,
     ) -> bool:
-        """Queue a policy step for evaluation unless the trial is inactive or stopped."""
+        """Queue a dual-arm policy step for evaluation unless the trial is inactive or stopped."""
+        return self.enqueue({'left': left, 'right': right})
+
+    def enqueue(self, bundles: Mapping[str, tuple[Sequence[str], Sequence[Any]] | None]) -> bool:
+        """Queue one policy step ({arm: (names, values)}) unless the trial is inactive or stopped."""
         if not self.active or self.stopped:
             return False
-        self._pending.append((left, right))
+        self._pending.append(dict(bundles))
         return True
 
     def _stale_reason(self, now: float) -> str | None:
@@ -567,7 +639,7 @@ class PolicyGate:
         elif now - self.last_motor_status_time >= self.monitor_timeout_s:
             return f'모터 상태 갱신 중단 ({self.monitor_timeout_s} s 초과)'
 
-        for arm in ARMS:
+        for arm in self.arms:
             ts = self.last_state_time[arm]
             if ts is None:
                 if now - self.trial_start_time >= self.state_timeout_s:
@@ -575,7 +647,7 @@ class PolicyGate:
             elif now - ts >= self.state_timeout_s:
                 return f'{arm} 관절 상태 갱신 중단 ({self.state_timeout_s} s 초과)'
 
-        for cam in CAMERAS:
+        for cam in self.cameras:
             ts = self.last_image_time[cam]
             if ts is None:
                 if now - self.trial_start_time >= self.image_timeout_s:
@@ -597,16 +669,16 @@ class PolicyGate:
         return None
 
     def ready(self, now: float) -> tuple[bool, list[str]]:
-        """Check whether valid states for both arms, both cameras, and motor status have arrived."""
+        """Check whether valid states for every arm and camera, and motor status have arrived."""
         now_f = _finite_float(now, 'now')
         if not self.active or self.stopped:
             return False, ['관문 비활성 또는 정지됨']
         missing: list[str] = []
-        for arm in ARMS:
+        for arm in self.arms:
             ts = self.last_state_time[arm]
             if self.current_pose[arm] is None or ts is None or now_f - ts >= self.state_timeout_s:
                 missing.append(f'{arm} 관절 상태')
-        for cam in CAMERAS:
+        for cam in self.cameras:
             ts = self.last_image_time[cam]
             if ts is None or now_f - ts >= self.image_timeout_s:
                 missing.append(f'{cam} 영상')
@@ -625,6 +697,31 @@ class PolicyGate:
         now: float,
     ) -> StepDecision:
         """Validate and step-clamp one dual-arm policy step."""
+        return self.submit({'left': left, 'right': right}, now)
+
+    def submit_vector(self, action: Sequence[Any], now: float) -> StepDecision:
+        """Validate one flat policy action: 6 values per arm in arms order, JOINTS order in each arm.
+
+        A vector of the wrong length is rejected (one arm: 6, omx_dual: 12).
+        """
+        n = len(JOINTS)
+        dof = n * len(self.arms)
+        if isinstance(action, (str, bytes)) or not isinstance(action, Sequence):
+            try:
+                action = list(action)  # numpy arrays, tensors
+            except TypeError:
+                return StepDecision(False, None, f'행동이 숫자 목록이 아닙니다: {action!r}')
+        if len(action) != dof:
+            return StepDecision(False, None, f'행동 차원이 {dof}가 아니라 {len(action)}입니다.')
+        bundles = {arm: (JOINTS, list(action[i * n:(i + 1) * n])) for i, arm in enumerate(self.arms)}
+        return self.submit(bundles, now)
+
+    def submit(
+        self,
+        bundles: Mapping[str, tuple[Sequence[str], Sequence[Any]] | None],
+        now: float,
+    ) -> StepDecision:
+        """Validate and step-clamp one policy step: one (names, values) bundle per arm."""
         now_f = _finite_float(now, 'now')
         if not self.active:
             return StepDecision(False, None, '시도가 시작되지 않았습니다.')
@@ -639,12 +736,12 @@ class PolicyGate:
         if not is_ready:
             return StepDecision(False, None, f'초기 입력 대기 중: {", ".join(missing)}')
 
-        parsed, err = validate_step(left, right, self.joint_limits, clamp=self.out_of_range == 'clamp')
+        parsed, err = validate_bundles(bundles, self.joint_limits, self.arms, clamp=self.out_of_range == 'clamp')
         if parsed is None:
             return StepDecision(False, None, err)
 
         if self.prev_target is None:
-            reference = {arm: list(self.current_pose[arm]) for arm in ARMS}
+            reference = {arm: list(self.current_pose[arm]) for arm in self.arms}
         else:
             reference = self.prev_target
 
@@ -652,7 +749,7 @@ class PolicyGate:
         self.prev_target = clamped
         formatted = {
             arm: (self._output_names(arm), list(clamped[arm]))
-            for arm in ARMS
+            for arm in self.arms
         }
         return StepDecision(True, formatted)
 
@@ -664,8 +761,7 @@ class PolicyGate:
             return StepDecision(False, None, stop_action.reason, stop_action=stop_action)
         if not self._pending:
             return None
-        left, right = self._pending.popleft()
-        return self.submit_step(left, right, now_f)
+        return self.submit(self._pending.popleft(), now_f)
 
     def end_trial(self) -> None:
         """End the trial without a stop: no more targets until start_trial."""
@@ -678,8 +774,8 @@ class PolicyGate:
         self.stop_service_detail = detail.strip() if isinstance(detail, str) and detail.strip() else None
 
     def record_arm_stop_result(self, arm: str, ok: bool, detail: str | None = None) -> None:
-        """Record stop/hold verification result separately for left or right follower."""
-        if arm not in ARMS:
+        """Record stop/hold verification result separately for each follower."""
+        if arm not in self.arms:
             raise ValueError(f'알 수 없는 팔 이름입니다: {arm!r}')
         self.arm_stop_ok[arm] = bool(ok)
         self.arm_stop_detail[arm] = detail.strip() if isinstance(detail, str) and detail.strip() else None
@@ -704,8 +800,12 @@ _SECTIONS = {
 }
 
 
-def load_config(path: str = DEFAULT_CONFIG) -> dict[str, Any]:
-    """Read configs/dual_arm.yaml. Every value is required; nothing is filled in."""
+def load_config(path: str = DEFAULT_CONFIG, arms: Sequence[str] = ARMS) -> dict[str, Any]:
+    """Read configs/dual_arm.yaml. Every value is required; nothing is filled in.
+
+    arms: the arms the limits are checked for (one arm: (<set>,); limits may then be one
+    joint mapping or {<set>: joint mapping}).
+    """
     import yaml
 
     if not os.path.isfile(path):
@@ -721,8 +821,8 @@ def load_config(path: str = DEFAULT_CONFIG) -> dict[str, Any]:
     missing = [k for k in _SECTIONS if k not in data]
     if unknown or missing:
         raise ValueError(f'{os.path.basename(path)}: 알 수 없는 항목 {unknown}, 빠진 항목 {missing}')
-    normalize_joint_limits(data['limits'])
-    normalize_max_step(data['max_step'])
+    normalize_joint_limits(data['limits'], arms)
+    normalize_max_step(data['max_step'], arms)
     out_of_range = data.get('out_of_range', 'reject')
     if out_of_range not in OUT_OF_RANGE:
         raise ValueError(f'out_of_range 는 {", ".join(OUT_OF_RANGE)} 중 하나입니다: {out_of_range!r}')

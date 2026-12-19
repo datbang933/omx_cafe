@@ -16,8 +16,47 @@
 | `act` | 모방학습. 처음부터 학습(52M) | 쓰지 않음 | 배치 16: 약 2.0 GB, 9.3 step/s(20,000스텝 약 36분) |
 | `smolvla` | VLA. `lerobot/smolvla_base`(450M)에서 미세조정, 학습하는 파라미터 100M | 씀(`TASKS`) | 배치 16: 약 4.5 GB, 2.2 step/s(6,000스텝 약 46분) |
 | `diffusion` | 모방학습 대안(`PLAN.md` 4단계 대안) | 쓰지 않음 | 재지 않음 |
+| `pi05` | VLA π0.5. `lerobot/pi05_base`에서 미세조정(`--policy.type=pi05 --policy.pretrained_path=...`) | 씀(`TASKS`) | 재지 않음. 12 GB에는 들어가지 않을 것으로 본다. Thor 등 큰 메모리 GPU에서 잰다 |
 
-Cyclo는 `pi0`, `pi05`, `xvla` 등도 추론하지만, 12 GB로는 Pi0 계열 전체 미세조정이 어렵다. SmolVLA로 ACT와 비교한 뒤 정한다.
+Cyclo는 `pi0`, `xvla` 등도 추론한다. 12 GB로는 Pi0 계열 전체 미세조정이 어렵다. `pi05` 프리셋은 학습 명령만 만들어 두었고, 학습은 다른 GPU에서 한다(`docs/plan/2026-12-19-ice-to-cup-pi05.md` T1, P4).
+
+## 한 팔 (omx_<세트>, 6관절)
+
+`train.py`는 데이터셋 `meta/info.json`으로 한 팔과 양팔을 가린다.
+
+- state 차원 12 또는 `robot_type` `omx_dual`: 양팔. 아래 절차 그대로.
+- state 차원 6: 한 팔. 세트 이름은 다음 순서로 정한다.
+  1. `--set <세트>`
+  2. 데이터셋 `robot_type`이 `omx_<세트>`이고 그 세트가 `configs/sets.yaml`에 있을 때
+  3. `configs/sets.yaml`에 세트가 하나뿐일 때 그 세트
+  - `sets.yaml`이 없으면 `sets.example.yaml`을 읽는다. 다른 파일은 `--sets-file`로 준다.
+- 한 팔 성분 이름: `joint1` … `joint5`, `gripper_joint_1` 순서(Cyclo 한 팔 변환 결과). `<세트>_joint1` … 도 받는다. 순서가 다르면 학습하지 않는다.
+- 한 팔 카메라: `sets.yaml`의 `cameras` 이름(지금 `top`, `wrist`). 데이터셋 키는 `observation.images.rgb.<카메라>`.
+
+시험용 한 팔 데이터셋(얼음 모형을 집어 고정된 컵에 넣는 궤적, 위·손목 카메라 그림):
+
+```bash
+learning/.venv/bin/python learning/make_synthetic_dataset.py --root <저장소 밖 폴더>/omx_ice_synth --episodes 20 --task ICE
+learning/.venv/bin/python learning/train.py act  --dataset <저장소 밖 폴더>/omx_ice_synth --output <모델 폴더>/act_ice  --dry-run
+learning/.venv/bin/python learning/train.py pi05 --dataset <저장소 밖 폴더>/omx_ice_synth --output <모델 폴더>/pi05_ice --dry-run
+```
+
+- 과제 `ICE`의 문장은 `put the ice in the cup`이다. 기획안 D7이고 아직 사용자 결정 전이다. Cyclo 녹화 Task Instruction과 같게 쓴다.
+- 얼음 자리는 에피소드마다 10 × 10 cm 안에서 흩뜨린다. 관절 값은 근사 역기구학 값이라 **실제 팔로 보내지 않는다.**
+
+### π0.5 (`pi05`)
+
+- 명령: `--policy.type=pi05 --policy.pretrained_path=lerobot/pi05_base --policy.gradient_checkpointing=true --policy.dtype=bfloat16`, chunk 50.
+  - LeRobot 0.6.1 `docs/source/pi05.mdx`의 미세조정 예를 따랐다.
+  - `rename_map`을 쓰지 않는다. 체크포인트의 카메라 키가 데이터셋 키(`top`, `wrist`) 그대로라 Cyclo가 바로 맞춘다.
+- 기본 배치 32, 30,000 스텝. 문서 예의 배치와 `PI05Config.scheduler_decay_steps`에 맞춘 출발값이다. 학습할 GPU에서 재고 다시 정한다.
+- 학습 전에 두 가지를 본다.
+  - 과제 문장: `total_tasks`가 0이면 멈춘다. Cyclo `manifest.yaml`에서 `pi05`는 `requires_instruction: true`다.
+  - 분위수 통계: π0.5는 state/action을 분위수(q01, q99)로 정규화한다. `meta/stats.json`에 없으면 멈춘다.
+    - **Cyclo 변환 결과에는 분위수가 없다**(2026-12-19, `Task_1_towel_t1_*` 확인). 학습 전에 LeRobot의 `src/lerobot/scripts/augment_dataset_quantile_stats.py`로 더한다.
+    - 또는 `-- --policy.normalization_mapping='{"ACTION": "MEAN_STD", "STATE": "MEAN_STD", "VISUAL": "IDENTITY"}'`를 붙인다.
+    - `make_synthetic_dataset.py` 결과에는 분위수가 있다(LeRobot이 만든다).
+- 토크나이저 `google/paligemma-3b-pt-224`를 Hugging Face에서 받는다(`processor_pi05.py`). 처음 받을 때 접근 허락과 토큰이 필요할 수 있다.
 
 ## 설치 (학습 PC 한 번)
 
@@ -122,6 +161,7 @@ preprocessing:
 
 ## 남은 확인
 
+- 한 팔: `offline_eval.py`, `export_cyclo.py`, `ui/server.py`의 데이터셋 검사, `scripts/model_archive.py`는 아직 양팔(12관절, `top`·`side`) 전용이다. 한 팔 모델을 평가·내보내기 전에 고친다(P4).
 - Cyclo 변환 결과의 state/action 성분 이름이 `left_joint1` … 인지(실제 녹화 첫 에피소드, `PLAN.md` 3단계 6번)
 - 학습 해상도(Cyclo 녹화 영상 크기)에서 SmolVLA 배치와 속도, ACT와 SmolVLA의 실제 팔 성공률 비교(4단계)
 - Cyclo 안에서 내보낸 SmolVLA를 LOAD하고 `top`·`side` 매칭이 되는지(이 PC에는 Cyclo가 아직 없다)
@@ -130,8 +170,8 @@ preprocessing:
 
 | 파일 | 내용 |
 |---|---|
-| `omx_lerobot.py` | 특징 이름, 관절 순서 검사, 행동 나누기, 지시문, 정책별 학습 출발값 |
-| `make_synthetic_dataset.py` | 시험용 양팔 수건 개기 데이터셋 |
+| `omx_lerobot.py` | 한 팔·양팔 구성(`Layout`), sets.yaml 읽기, 특징 이름, 관절 순서 검사, 행동 나누기, 지시문, 정책별 학습 출발값 |
+| `make_synthetic_dataset.py` | 시험용 양팔 수건 개기(T1, T2) / 한 팔 얼음 → 컵(ICE) 데이터셋 |
 | `train.py` | 데이터셋 검사 + `lerobot-train` |
 | `offline_eval.py` | 학습에 쓰지 않은 에피소드로 열린 고리 평가 |
 | `export_cyclo.py` | Cyclo 추론용 체크포인트 내보내기 |

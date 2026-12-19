@@ -11,6 +11,7 @@ from policy_gate import (  # noqa: E402
     INFERENCE_COMMAND_SERVICE,
     INFERENCE_STOP_COMMAND,
     PolicyGate,
+    load_config,
     split_step,
 )
 
@@ -330,6 +331,137 @@ class OutOfRangeClamp(unittest.TestCase):
         with self.assertRaises(ValueError):
             PolicyGate(joint_limits=JOINT_LIMITS, max_step=MAX_STEP, state_timeout_s=0.5,
                        image_timeout_s=0.5, monitor_timeout_s=3.0, out_of_range='ignore')
+
+
+def example_one_arm():
+    """First set and the cameras of configs/sets.example.yaml (the code does not name sets)."""
+    import yaml
+    path = os.path.join(os.path.dirname(SCRIPTS), 'configs', 'sets.example.yaml')
+    with open(path, encoding='utf-8') as f:
+        data = yaml.safe_load(f)
+    return next(iter(data['sets'])), tuple(data['cameras'])
+
+
+class SingleArmGate(unittest.TestCase):
+    """One arm (6-DOF steps): arms=(<set>,), cameras from sets.yaml (P1b)."""
+
+    def make(self, out_of_range='reject', arm=None, cameras=None, output_prefixed=False):
+        set_name, cams = example_one_arm()
+        self.arm = arm or set_name
+        self.cameras = cameras or cams
+        gate = PolicyGate(joint_limits=JOINT_LIMITS, max_step=MAX_STEP, state_timeout_s=0.5,
+                          image_timeout_s=0.5, monitor_timeout_s=3.0, out_of_range=out_of_range,
+                          arms=(self.arm,), cameras=self.cameras, output_prefixed=output_prefixed)
+        gate.start_trial(0.0)
+        self.assertTrue(gate.update_joint_state(self.arm, JOINTS, [0.0, -0.5, 0.5, 0.4, 0.0, 0.0], 0.0))
+        for cam in self.cameras:
+            gate.update_image(cam, 0.0)
+        gate.update_motor_status(0.0, ok=True)
+        return gate
+
+    def test_six_dof_step_accepted(self):
+        gate = self.make()
+        ok, missing = gate.ready(0.01)
+        self.assertTrue(ok, missing)
+        target = [0.05, -0.45, 0.55, 0.45, 0.0, 0.005]
+        decision = gate.submit_vector(target, 0.01)
+        self.assertTrue(decision.accepted, decision.reason)
+        self.assertEqual(set(decision.targets), {self.arm})
+        names, values = decision.targets[self.arm]
+        self.assertEqual(names, JOINTS)
+        for got, want in zip(values, target):
+            self.assertAlmostEqual(got, want)
+        # The same step as one (names, values) bundle.
+        decision = gate.submit({self.arm: (JOINTS, target)}, 0.02)
+        self.assertTrue(decision.accepted, decision.reason)
+
+    def test_out_of_range_clamped_to_limit(self):
+        gate = self.make('clamp')
+        decision = gate.submit_vector([0.0, -1.95, 1.6, 0.4, 0.0, 0.0], 0.01)
+        self.assertTrue(decision.accepted, decision.reason)
+        values = decision.targets[self.arm][1]
+        # joint2 -1.95 -> lower limit -1.87, then max_step 0.10 from -0.5 -> -0.6
+        self.assertAlmostEqual(values[1], -0.6)
+        self.assertAlmostEqual(values[2], 0.6)   # joint3 1.6 within limit, max_step from 0.5
+        # Close to the limit: the clamp itself shows.
+        gate = self.make('clamp')
+        gate.update_joint_state(self.arm, JOINTS, [0.0, -1.85, 1.6, 0.4, 0.0, 0.0], 0.0)
+        decision = gate.submit_vector([0.0, -1.95, 1.75, 0.4, 0.0, 0.0], 0.01)
+        self.assertTrue(decision.accepted, decision.reason)
+        self.assertAlmostEqual(decision.targets[self.arm][1][1], -1.87)
+        self.assertAlmostEqual(decision.targets[self.arm][1][2], 1.68)
+        # reject mode drops the same step.
+        gate = self.make('reject')
+        decision = gate.submit_vector([0.0, -1.95, 0.5, 0.4, 0.0, 0.0], 0.01)
+        self.assertFalse(decision.accepted)
+        self.assertIn('joint2', decision.reason)
+
+    def test_wrong_dimension_rejected(self):
+        gate = self.make('clamp')
+        for bad in ([0.0] * 5, [0.0] * 7, [0.0] * 12):
+            decision = gate.submit_vector(bad, 0.01)
+            self.assertFalse(decision.accepted)
+            self.assertIsNone(decision.targets)
+            self.assertIn('차원', decision.reason)
+        # A bundle with 5 values, or with a 12-DOF dual step, is refused too.
+        decision = gate.submit({self.arm: (JOINTS[:5], [0.0] * 5)}, 0.01)
+        self.assertFalse(decision.accepted)
+        decision = gate.submit({'left': (JOINTS, [0.0] * 6), 'right': (JOINTS, [0.0] * 6)}, 0.01)
+        self.assertFalse(decision.accepted)
+        # Nothing was sent, so the next good step still starts from the present pose.
+        decision = gate.submit_vector([0.0, -0.5, 0.5, 0.4, 0.0, 0.0], 0.02)
+        self.assertTrue(decision.accepted, decision.reason)
+
+    def test_any_set_name_and_prefixed_names(self):
+        gate = self.make(arm='arm_a', output_prefixed=True)
+        names = [f'arm_a_{j}' for j in JOINTS]
+        decision = gate.submit({'arm_a': (names, [0.0, -0.5, 0.5, 0.4, 0.0, 0.0])}, 0.01)
+        self.assertTrue(decision.accepted, decision.reason)
+        self.assertEqual(decision.targets['arm_a'][0], tuple(names))
+
+    def test_stop_holds_the_one_arm(self):
+        gate = self.make()
+        self.assertTrue(gate.enqueue({self.arm: (JOINTS, [0.0, -0.5, 0.5, 0.4, 0.0, 0.0])}))
+        action = gate.check_stop(0.6)   # joint state older than state_timeout_s
+        self.assertIsNotNone(action)
+        self.assertEqual(set(action.hold_targets), {self.arm})
+        self.assertEqual(action.dropped_steps, 1)
+        gate.record_stop_service_result(True)
+        self.assertFalse(gate.stop_confirmed())
+        gate.record_arm_stop_result(self.arm, True)
+        self.assertTrue(gate.stop_confirmed())
+
+    def test_missing_camera_keeps_gate_closed(self):
+        gate = self.make()
+        gate.start_trial(1.0)
+        gate.update_joint_state(self.arm, JOINTS, [0.0, -0.5, 0.5, 0.4, 0.0, 0.0], 1.0)
+        gate.update_image(self.cameras[0], 1.0)
+        gate.update_motor_status(1.0, ok=True)
+        decision = gate.submit_vector([0.0, -0.5, 0.5, 0.4, 0.0, 0.0], 1.01)
+        self.assertFalse(decision.accepted)
+        if len(self.cameras) > 1:
+            self.assertIn(self.cameras[1], decision.reason)
+        with self.assertRaises(ValueError):
+            gate.update_image('side' if 'side' not in self.cameras else 'nowhere', 1.0)
+
+    def test_load_config_for_one_arm(self):
+        import tempfile
+        import yaml
+        example = os.path.join(os.path.dirname(SCRIPTS), 'configs', 'dual_arm.example.yaml')
+        with open(example, encoding='utf-8') as f:
+            data = yaml.safe_load(f)
+        arm, _ = example_one_arm()
+        flat = isinstance(data['limits'], dict) and 'joint1' in data['limits']
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, 'gate.yaml')
+            if not flat:
+                data['limits'] = {arm: data['limits'][next(iter(data['limits']))]}
+                data['max_step'] = {arm: data['max_step'][next(iter(data['max_step']))]}
+            with open(path, 'w', encoding='utf-8') as f:
+                yaml.safe_dump(data, f)
+            config = load_config(path, arms=(arm,))
+            PolicyGate(joint_limits=config['limits'], max_step=config['max_step'], state_timeout_s=0.5,
+                       image_timeout_s=0.5, monitor_timeout_s=3.0, arms=(arm,), cameras=('top',))
 
 
 if __name__ == '__main__':

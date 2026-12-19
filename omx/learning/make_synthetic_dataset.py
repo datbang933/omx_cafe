@@ -7,6 +7,12 @@ PLAN.md 3.5절 배치(팔로워 1번 관절 축 간격 300 mm, 수건 300 x 200 
 수건 자리를 에피소드마다 흩뜨려, 정책이 영상을 봐야 맞출 수 있게 한다.
 
     learning/.venv/bin/python learning/make_synthetic_dataset.py --root <출력 폴더> --episodes 40 --task T1
+
+한 팔(--task ICE): 한 팔(omx_<세트>, 6관절)이 작업대 위 얼음 모형을 집어 고정된 컵에 넣는다.
+카메라는 sets.yaml의 cameras(예: top, wrist)다. 세트 이름은 --set, 없으면 sets.yaml에 하나뿐인 세트.
+얼음 자리를 에피소드마다 약 10 x 10 cm(기획 D3 제안) 안에서 흩뜨린다.
+
+    learning/.venv/bin/python learning/make_synthetic_dataset.py --root <출력 폴더> --episodes 20 --task ICE
 """
 
 from __future__ import annotations
@@ -20,7 +26,17 @@ import sys
 import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from omx_lerobot import ACTION_KEY, IMAGE_KEYS, STATE_KEY, TASKS, dual_feature_names  # noqa: E402
+from omx_lerobot import (  # noqa: E402
+    ACTION_KEY,
+    IMAGE_KEYS,
+    JOINTS,
+    SINGLE_ARM_TASKS,
+    STATE_KEY,
+    TASKS,
+    dual_feature_names,
+    load_sets,
+    single_layout,
+)
 
 FPS = 15
 H, W = 240, 320
@@ -34,7 +50,12 @@ OPEN, CLOSED = 1.0, 0.0
 
 def ik(arm: str, x: float, y: float, z: float, grip: float) -> list[float]:
     """손끝 (x, y, z) mm를 근사 관절 값(rad)으로 바꾼다. 그리퍼는 닿는 한 가장 아래를 향하게 한다."""
-    bx, by = BASES[arm]
+    return ik_from(BASES[arm], x, y, z, grip, arm)
+
+
+def ik_from(base: tuple[float, float], x: float, y: float, z: float, grip: float, label: str = 'arm') -> list[float]:
+    """1번 관절 축이 base (x, y) mm에 있는 팔의 근사 역기구학."""
+    bx, by = base
     dx, dy = x - bx, y - by
     q1 = math.atan2(-dx, dy)  # 1번 관절 0 = +Y(작업 방향), 반시계가 +
     r = math.hypot(dx, dy)
@@ -46,7 +67,7 @@ def ik(arm: str, x: float, y: float, z: float, grip: float) -> list[float]:
         if d <= reach:
             break
     else:
-        raise ValueError(f'{arm} 팔이 닿지 않는 점입니다: ({x:.0f}, {y:.0f}, {z:.0f})')
+        raise ValueError(f'{label} 팔이 닿지 않는 점입니다: ({x:.0f}, {y:.0f}, {z:.0f})')
     c3 = (d * d - L2 * L2 - L3 * L3) / (2 * L2 * L3)
     q3e = math.acos(max(-1.0, min(1.0, c3)))
     a2 = math.atan2(wz, wr) + math.atan2(L3 * math.sin(q3e), L2 + L3 * math.cos(q3e))
@@ -207,6 +228,178 @@ def render_side(t: Towel, tips) -> np.ndarray:
     return img
 
 
+# ---- 한 팔: 얼음 모형을 컵에 넣기 (--task ICE) ----
+# 작업대 좌표: 팔로워 1번 관절 축이 (0, 0), +Y가 작업 방향(조작자에게서 먼 쪽), mm.
+ICE_CENTER = (-70.0, 170.0)   # 얼음을 흩뜨리는 사각형의 가운데
+ICE_SPREAD = 50.0             # 가운데에서 ±50 mm = 10 x 10 cm
+ICE_SIZE = 20.0               # 한 변
+CUP = (90.0, 170.0)           # 컵 가운데(고정)
+CUP_RADIUS = 40.0
+CUP_RIM_Z = 90.0
+SINGLE_HOME = (0.0, 120.0, 90.0)
+SINGLE_BASE = (0.0, 0.0)
+
+
+def ice_keyframes(ix: float, iy: float) -> list[tuple[float, tuple[float, float, float, float], str]]:
+    """(지속 초, 손끝 (x, y, z, 그리퍼), 구간 이름). ix, iy는 얼음 자리."""
+    home = (*SINGLE_HOME, OPEN)
+    cx, cy = CUP
+    above_cup = CUP_RIM_Z + 30
+    return [
+        (0.6, home, 'start'),
+        (1.6, (ix, iy, 50, OPEN), 'reach_ice'),
+        (0.7, (ix, iy, 8, OPEN), 'descend'),
+        (0.5, (ix, iy, 8, CLOSED), 'grasp'),
+        (0.8, (ix, iy, 80, CLOSED), 'lift'),
+        (1.5, (cx, cy, above_cup, CLOSED), 'carry'),
+        (0.5, (cx, cy, above_cup, OPEN), 'release'),
+        (1.5, home, 'home'),
+    ]
+
+
+def ice_rollout(rng: np.random.Generator) -> tuple[list[tuple], dict[str, float]]:
+    """프레임마다 손끝 (x, y, z, 그리퍼)와 얼음 처음 자리를 돌려준다."""
+    ix = ICE_CENTER[0] + rng.uniform(-ICE_SPREAD, ICE_SPREAD)
+    iy = ICE_CENTER[1] + rng.uniform(-ICE_SPREAD, ICE_SPREAD)
+    ks = ice_keyframes(ix, iy)
+    frames: list[tuple] = []
+    prev = ks[0][1]
+    for dur, target, _ in ks:
+        dur *= rng.uniform(0.85, 1.2)
+        n = max(1, round(dur * FPS))
+        for i in range(1, n + 1):
+            s = smooth(i / n)
+            frames.append(tuple(p + (q - p) * s for p, q in zip(prev, target)))
+        prev = target
+    return frames, {'ix': ix, 'iy': iy}
+
+
+class Ice:
+    """잡히면 손끝을 따라가고, 컵 위에서 놓이면 컵 안에 들어가는 얼음."""
+
+    def __init__(self, x: float, y: float):
+        self.x, self.y, self.z = x, y, 0.0
+        self.held = False
+        self.in_cup = False
+
+    def step(self, tip: tuple) -> None:
+        x, y, z, g = tip
+        if not self.held and not self.in_cup and g < 0.5 and z < 15 and math.hypot(x - self.x, y - self.y) < 15:
+            self.held = True
+        if self.held:
+            self.x, self.y, self.z = x, y, max(0.0, z - 8)
+            if g >= 0.5:
+                self.held = False
+                if math.hypot(x - CUP[0], y - CUP[1]) < CUP_RADIUS - ICE_SIZE / 2:
+                    self.in_cup = True
+                    self.x, self.y, self.z = CUP[0], CUP[1], 0.0
+                else:
+                    self.z = 0.0
+
+
+def render_ice_top(ice: Ice, tip: tuple) -> np.ndarray:
+    """위 카메라: 작업대를 내려다본 그림. 컵은 고리, 얼음은 흰 사각형, 손끝은 빨간 점."""
+    img = np.full((H, W, 3), (40, 45, 50), np.uint8)
+    r, c = _px(*CUP)
+    rad = int(CUP_RADIUS / 500 * W)
+    _dot(img, r, c, rad, (150, 180, 200))
+    _dot(img, r, c, rad - 4, (60, 70, 80))
+    half = ICE_SIZE / 2
+    _rect(img, ice.x - half, ice.x + half, ice.y - half, ice.y + half, (240, 240, 240))
+    x, y, z, g = tip
+    r, c = _px(x, y)
+    _dot(img, r, c, 4 + int(z / 25), GRIP_COLOR['left'])
+    if g > 0.5:
+        _dot(img, r, c, 2, (255, 255, 255))
+    return img
+
+
+def render_ice_wrist(ice: Ice, tip: tuple) -> np.ndarray:
+    """손목 카메라: 손끝 아래를 본 그림. 얼음·컵이 손끝과의 상대 위치로 보이고, 가까울수록 크다."""
+    img = np.full((H, W, 3), (70, 65, 60), np.uint8)
+    x, y, z, g = tip
+    scale = 2.0 * 120.0 / (z + 40.0)  # 높을수록 작게
+
+    def at(px: float, py: float) -> tuple[int, int]:
+        return int(H / 2 - (py - y) * scale), int(W / 2 + (px - x) * scale)
+
+    r, c = at(*CUP)
+    _dot(img, r, c, max(2, int(CUP_RADIUS * scale)), (150, 180, 200))
+    _dot(img, r, c, max(1, int((CUP_RADIUS - 4) * scale)), (90, 95, 100))
+    if not ice.held:
+        r, c = at(ice.x, ice.y)
+        half = max(1, int(ICE_SIZE / 2 * scale))
+        img[max(r - half, 0):max(r + half, 0), max(c - half, 0):max(c + half, 0)] = (240, 240, 240)
+    # 그리퍼 손가락: 열림이면 벌어지고 닫힘이면 붙는다. 잡은 얼음은 손가락 사이에 보인다.
+    gap = int(10 + 40 * g)
+    img[H - 60:H, W // 2 - gap - 12:W // 2 - gap] = (30, 30, 30)
+    img[H - 60:H, W // 2 + gap:W // 2 + gap + 12] = (30, 30, 30)
+    if ice.held:
+        img[H - 50:H - 20, W // 2 - 10:W // 2 + 10] = (240, 240, 240)
+    return img
+
+
+def resolve_set(set_name: str | None, sets_file: str | None = None) -> tuple[str, tuple[str, ...]]:
+    """한 팔 세트 이름과 카메라 이름. --set이 없으면 sets.yaml에 하나뿐인 세트."""
+    sets = load_sets(sets_file)
+    if set_name is None:
+        if len(sets.sets) != 1:
+            raise SystemExit(f'{sets.path}에 세트가 {len(sets.sets)}개입니다. --set으로 고르세요({", ".join(sets.sets)}).')
+        set_name = sets.sets[0]
+    elif set_name not in sets.sets:
+        raise SystemExit(f'세트 {set_name}이(가) {sets.path}에 없습니다({", ".join(sets.sets)}).')
+    if not sets.cameras:
+        raise SystemExit(f'{sets.path}에 cameras가 없습니다.')
+    return set_name, sets.cameras
+
+
+def build_single(root: str, episodes: int, task: str, seed: int, overwrite: bool,
+                 set_name: str, cameras: tuple[str, ...]) -> None:
+    from lerobot.datasets.lerobot_dataset import LeRobotDataset
+
+    if os.path.exists(root):
+        if not overwrite:
+            raise SystemExit(f'{root}가 이미 있습니다. --overwrite로 지우고 다시 만든다.')
+        shutil.rmtree(root)
+    layout = single_layout(set_name, cameras)
+    # Cyclo 한 팔 변환 결과처럼 접두어 없는 관절 이름(scripts/config_tool.py cyclo_config의 joint_names).
+    names = list(JOINTS)
+    features = {
+        STATE_KEY: {'dtype': 'float32', 'shape': (len(names),), 'names': names},
+        ACTION_KEY: {'dtype': 'float32', 'shape': (len(names),), 'names': names},
+    }
+    keys = layout.image_keys()
+    for key in keys.values():
+        features[key] = {'dtype': 'video', 'shape': (H, W, 3), 'names': ['height', 'width', 'channels']}
+    renderers = {'top': render_ice_top, 'wrist': render_ice_wrist}
+    unknown = [c for c in cameras if c not in renderers]
+    if unknown:
+        raise SystemExit(f'시험용 그림을 만들 줄 모르는 카메라: {", ".join(unknown)} (top, wrist만)')
+    ds = LeRobotDataset.create(repo_id=f'local/{layout.robot_type}_synthetic', fps=FPS, root=root,
+                               robot_type=layout.robot_type, features=features, use_videos=True,
+                               image_writer_threads=4)
+    rng = np.random.default_rng(seed)
+    in_cup = 0
+    for ep in range(episodes):
+        frames, info = ice_rollout(rng)
+        ice = Ice(info['ix'], info['iy'])
+        cmds = [np.array(ik_from(SINGLE_BASE, *f, label=set_name), np.float32) for f in frames]
+        for i, tip in enumerate(frames):
+            ice.step(tip)
+            state = cmds[max(0, i - 2)] + rng.normal(0, 0.002, len(names)).astype(np.float32)
+            action = cmds[min(i + 1, len(cmds) - 1)]
+            frame = {STATE_KEY: state, ACTION_KEY: action, 'task': TASKS[task]}
+            for cam, key in keys.items():
+                frame[key] = renderers[cam](ice, tip)
+            ds.add_frame(frame)
+        ds.save_episode()
+        in_cup += ice.in_cup
+        print(f'에피소드 {ep + 1}/{episodes}: {len(frames)}프레임, 얼음 ({info["ix"]:+.0f}, {info["iy"]:+.0f}) mm, '
+              f'컵 안 {"예" if ice.in_cup else "아니오"}', flush=True)
+    ds.finalize()
+    print(f'완료: {root} ({layout.robot_type}, 카메라 {", ".join(cameras)}, 컵 안 {in_cup}/{episodes})')
+
+
 def build(root: str, episodes: int, task: str, seed: int, overwrite: bool) -> None:
     from lerobot.datasets.lerobot_dataset import LeRobotDataset
 
@@ -252,8 +445,16 @@ def main(argv=None) -> int:
     ap.add_argument('--task', choices=sorted(TASKS), default='T1')
     ap.add_argument('--seed', type=int, default=0)
     ap.add_argument('--overwrite', action='store_true')
+    ap.add_argument('--set', help='한 팔 과제(ICE)의 세트 이름. 없으면 sets.yaml에 하나뿐인 세트')
+    ap.add_argument('--sets-file', help='sets.yaml 경로(기본 configs/sets.yaml, 없으면 sets.example.yaml)')
     a = ap.parse_args(argv)
-    build(a.root, a.episodes, a.task, a.seed, a.overwrite)
+    if a.task in SINGLE_ARM_TASKS:
+        set_name, cameras = resolve_set(a.set, a.sets_file)
+        build_single(a.root, a.episodes, a.task, a.seed, a.overwrite, set_name, cameras)
+    else:
+        if a.set:
+            raise SystemExit(f'--set은 한 팔 과제({", ".join(sorted(SINGLE_ARM_TASKS))})에만 씁니다.')
+        build(a.root, a.episodes, a.task, a.seed, a.overwrite)
     return 0
 
 
