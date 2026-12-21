@@ -1,0 +1,68 @@
+# ./omx skill (scripts/arm_skill.py) 저수준 도구의 안전 값.
+# configs/skill.yaml 이 있으면 그것을, 없으면 이 파일을 읽는다. 모든 항목이 있어야 한다(빠진 값을 채우지 않는다).
+# 좌표는 한 팔의 베이스 좌표(scripts/arm_ik.py): 원점은 1번 관절 축이 팔이 선 면과 만나는 점, x 앞, y 왼쪽, z 위, mm.
+# 모두 출발값이다. R3(리더 없이 첫 이동)에서 실제 팔로 확인한다.
+# 두 팔일 때 세트마다 다르면 sets: <세트>: 아래에 바꿀 항목만 같은 형식으로 적는다(항목 단위로 덮어쓴다).
+
+table:
+  z_mm: 0.0            # 작업대 면 높이. 팔이 작업대 위에 바로 서 있으면 0
+  clearance_mm: 3.0    # 팔과 손가락의 포락(model.py 캡슐)이 면 위로 남길 여유. 손가락 포락은 손끝 점보다 약 6 mm 아래까지 나간다
+
+# 손끝(집는 점) 목표가 들어가야 하는 상자. move_to, move_by, move_joints, home 의 끝점에 적용한다.
+# R1 범위 지도: 수직 집기는 반지름 약 110~280 mm 앞쪽 반원 띠(높이 100 mm에서는 72~253 mm).
+box:
+  x_mm: [100.0, 280.0]
+  y_mm: [-200.0, 200.0]
+  z_mm: [10.0, 200.0]    # 작업대 면(table.z_mm)에서 잰 높이. 10 mm면 손가락 포락 최저점이 면 위 약 3.6 mm
+  r_mm: [120.0, 270.0]   # 1번 관절 축에서의 수평 거리
+
+move:
+  max_move_mm: 30.0      # move_by 한 번의 최대 이동 거리
+  joint_speed: 0.3       # rad/s. 팔 관절 최고 속도(궤적의 가장 빠른 순간). ./omx pose 의 0.3과 같다
+  gripper_speed: 0.5     # rad/s. 그리퍼 최고 속도
+  min_duration_s: 0.5    # 아무리 짧은 이동도 이 시간 이상
+  rate_hz: 100.0         # 정책 토픽에 목표를 보내는 주기(리더와 같은 즉시 목표 한 점씩)
+  path_step_rad: 0.01    # 경로 중간 자세를 검사하는 간격(가장 많이 움직이는 관절 기준)
+
+arrive:
+  tolerance_rad: 0.05          # 팔 관절 5개가 모두 이 안이면 도착
+  gripper_tolerance_rad: 0.08  # 그리퍼가 이 안이면 도착
+  timeout_s: 3.0               # 궤적이 끝난 뒤 도착을 기다리는 시간
+  still_rad: 0.005             # 닫는 그리퍼가 still_s 동안 이 폭 안에 있으면 멈춘 것(물체를 쥠)으로 본다
+  still_s: 0.3
+
+gripper:
+  open: 0.8      # gripper_joint_1 rad. 관문 한계 [-0.11, 1.1] 안
+  close: -0.10   # 팔로워 기계적 닫힘 끝 약 -0.106 (dual_arm.example.yaml 주석)
+
+# home: 손끝 (180, 0, 150) mm, 위에서 수직(arm_ik.solve). 도 단위 joint1~joint5. 그리퍼는 그대로 둔다.
+home_deg: [0.5, -6.7, -13.4, 110.2, 0.0]
+
+gate:
+  wait_s: 3.0         # 관문 상태·관절 상태를 기다리는 시간, 그리고 관문이 첫 목표를 내보내기까지 기다리는 시간
+  output_gap_s: 0.3   # 보내는 중 관문 출력이 이만큼 끊기면 멈추고 실패로 돌려준다
+  state_max_age_s: 0.5  # 관절 상태가 이보다 오래되면 실패
+
+look:
+  wait_s: 2.0         # 카메라마다 새 영상을 기다리는 시간
+
+# park: ./omx stop 전에 가는 접은 자세(./omx skill park). 끄면 팔이 쉬는 자세로 처지는데, 그 근처라 거의 움직이지 않는다.
+# 순서: 그리퍼 닫기(close_gripper) → 손끝을 작업대 면 위 lift_mm 까지 곧장 올리기(이미 높으면 생략, 안 되면 home) → q_rad 로 접기.
+# 근거(R3, 2026-12-21): 꺼진 쉬는 자세 joint2 -1.80, joint3 1.73, joint4 1.59. 관문 한계 joint2 >= -1.81, joint3 <= 1.65 안쪽 0.03.
+# 끄면 joint3 이 약 0.1 rad 더 접히며 손끝이 약 18 mm 내려앉아(모델) 쉬는 자세가 된다. 그리퍼는 닫혀 있다.
+park:
+  q_rad: [0.0, -1.78, 1.62, 1.59, 0.0]   # joint1~joint5. park 끝점은 작업 공간 상자(box)를 보지 않는다
+  close_gripper: true      # 접기 전에 그리퍼를 닫는다(gripper.close). 큐브를 쥐었으면 쥔 채로 접는다
+  lift_mm: 120.0           # 접기 전 손끝 높이(작업대 면 table.z_mm 에서)
+  floor_mm: 5.0            # 접는 경로에서 팔·손가락 포락이 베이스 좌표 z 이 값 위(팔이 선 판 면은 z 0)
+  max_self_overlap_mm: 50.0  # 접은 자세는 model.py 캡슐로 손·몸통이 겹친다(park 48.6, 쉬는 자세 59.6 mm). 경로 끝에서 park 쪽으로만 늘어야 한다
+  tolerance_rad: 0.15      # ./omx stop 이 park 로 보는 joint2~4 허용 오차(쉬는 자세도 안에 든다: joint3 0.11)
+
+# 처짐 보정(move_to, move_by): 도착 뒤 팔이 멈추면 측정 관절의 손끝(FK)과 목표의 차이만큼 목표를 옮겨 다시 보낸다.
+# 관절이 무게로 덜 가는 것(R3: 높이 100 mm에서 joint2·3 0.03~0.05 rad, 손끝 8~14 mm 낮음)만 고친다. 모델과 실제 팔의 차이(0점, 링크 길이)는 못 고친다.
+correct:
+  enabled: true
+  threshold_mm: 3.0     # 손끝 오차가 이보다 크면 보정
+  max_rounds: 2         # 보정 최대 횟수
+  max_step_mm: 20.0     # 한 번 보정량(= 그때 오차) 상한. 넘으면 보정하지 않고 결과에 too_large
+  settle_s: 1.0         # 도착 뒤 팔이 멈추기를(arrive.still_rad, still_s) 기다리는 최대 시간

@@ -1,0 +1,6 @@
+# omx/agent 전용 venv(.venv)에만 설치한다. 시스템 python에는 넣지 않는다. README 「설치」.
+# 2026-12-21 설치 확인: anthropic 2.23.0 (httpx2 2.18.1), PyYAML 6.0.x, Pillow
+anthropic>=2.23,<3
+PyYAML>=6.0
+Pillow>=10.0
+pytest>=7.4

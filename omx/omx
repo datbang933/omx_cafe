@@ -33,6 +33,9 @@ usage() {
   joints [세트...] 팔이 꺼진 상태에서 네 팔의 관절 값과 공급 전압을 읽기만 해서 보여 준다
   monitor          모터 상태 기록을 지켜본다. 경보와 기록 끊김을 크게 알린다 (구동 중 터미널 앞에 띄워 둔다)
   pose <이름>      두 팔로워를 configs/poses.yaml 의 자세(start, end, wait)로 한 팔씩 옮긴다 (--no-leader --guard 로 켠 뒤)
+  skill <명령> ...  한 팔 저수준 도구(state, look, move_to, move_by, move_joints, open, close, grip, home, park). 결과는 JSON 한 줄.
+                   리더 없이 켰으면 끄기 전에 ./omx skill park (끄기 순서: park → stop)
+                   팔을 움직이는 명령은 ./omx start <세트> --no-leader 로 켠 뒤에만 된다. --dry-run 은 보내지 않고 검사만
   cameras          팔 없이 Zenoh와 카메라만 켠다 (카메라 위치 맞추기). 끌 때는 ./omx stop
   panel            브라우저 조작판을 연다: 켜기·끄기·자세, 실시간 카메라와 관절, 녹화·변환·학습·추론 (ui/README.md)
 
@@ -694,6 +697,24 @@ cmd_pose() {
     return "$rc"
 }
 
+# ---------------------------------------------------------------- skill
+
+# Low level skills of one arm for a planner (scripts/arm_skill.py, docs/plan R2). One line of
+# JSON on standard output, the exit code of the tool. Moves only through the policy gate
+# (./omx start <세트> --no-leader); the tool refuses otherwise. ROS messages go to $RUN/skill.log.
+cmd_skill() {
+    [ "$#" -gt 0 ] || die "사용법: ./omx skill <state|look|move_to|move_by|move_joints|open|close|grip|home|park> [값...] [--set 세트] [--dry-run]"
+    need_robot
+    sync_repo
+    trap 'rexec pkill -INT -f "scripts/arm_skill\.py" 2>/dev/null; exit 130' INT TERM HUP
+    docker exec "$ROBOT" bash -ic \
+        "mkdir -p $RUN; exec python3 $IN/scripts/arm_skill.py $(printf '%q ' "$@") --state-dir $RUN --look-dir $MON_IN/look --path-map $MON_IN=$MON_HOST 2>>$RUN/skill.log" \
+        2> >(grep -v -E 'cannot set terminal process group|no job control' >&2)
+    local rc=$?
+    trap - INT TERM HUP
+    return "$rc"
+}
+
 # ---------------------------------------------------------------- stop
 
 stop_pid() {   # container, pid file
@@ -702,18 +723,58 @@ stop_pid() {   # container, pid file
 }
 
 # Robot processes still running in the robot container: "<count> <name>" per name.
-ROBOT_PROCS='ros2_control_node|connect_guard\.py|omx_collision_guard\.[a-z_]+|dxl_monitor\.py|dual_relay\.py|policy_record_relay\.py|scripts/pose\.py|usb_cam_node_exe'
+ROBOT_PROCS='ros2_control_node|connect_guard\.py|omx_collision_guard\.[a-z_]+|dxl_monitor\.py|dual_relay\.py|policy_record_relay\.py|scripts/pose\.py|scripts/arm_skill\.py|usb_cam_node_exe'
 robot_left() {
     docker exec "$ROBOT" ps -eo args --no-headers 2>/dev/null \
         | grep -o -E "$ROBOT_PROCS" | sort | uniq -c | sed -E 's/^ *//'
+}
+
+# Without the leader (./omx start <세트> --no-leader) the follower should be folded at park
+# (./omx skill park) before the power goes: from anywhere else it drops, and an open gripper
+# held low hits the table. Prints one line: "park", "not <detail>" or "unknown <detail>".
+# Reads the joint state only (arm_skill.py state, the copy already in the container), at most 8 s.
+park_check() {   # set name
+    local out
+    out="$(rexec timeout 8 bash -ic "python3 $IN/scripts/arm_skill.py state --set $(printf '%q' "$1") --state-dir $RUN 2>>$RUN/skill.log" 2>/dev/null)"
+    printf '%s' "$out" | python3 -c '
+import json, sys
+try:
+    d = json.loads(sys.stdin.read().strip().splitlines()[-1])
+except (ValueError, IndexError):
+    print("unknown 관절 상태를 읽지 못했습니다"); sys.exit()
+if "at_park" not in d:
+    print("unknown " + str((d.get("error") or {}).get("detail") or "park 판정 없음")); sys.exit()
+q = ", ".join("%.2f" % v for v in d.get("q", [])[:5])
+print(("park " if d["at_park"] else "not ") + "%s, 관절 [%s] rad" % (d.get("park_worst", ""), q))
+' 2>/dev/null || echo "unknown 판정 실패"
 }
 
 cmd_stop() {
     [ "${1:-}" = -y ] && ASSUME_YES=1
     need_docker
     if running "$ROBOT" && arms_up && [ "$MOCK" != 1 ]; then
-        say "프로그램을 끄면 팔로워에 힘이 풀립니다. 팔로워 그리퍼를 테이블에 내려놓으세요."
-        confirm "내려놓았으면"
+        local env
+        env="$(rexec cat "$RUN/start.env" 2>/dev/null)"
+        if echo "$env" | grep -qx 'LEADER=0'; then
+            local park set sets
+            sets="$(echo "$env" | sed -n 's/^SETS=//p' | tr ',' ' ')"
+            for set in ${sets:-""}; do
+                park="$(park_check "$set")"
+                case "$park" in
+                    park\ *)
+                        say "팔로워 $set: park 자세입니다(${park#park }). 끄면 쉬는 자세로 조금 내려앉습니다." ;;
+                    *)
+                        warn "경고: 팔로워 $set 가 park 자세가 아닙니다(${park#* })."
+                        warn "  끄면 팔이 처지며 그리퍼가 작업대에 닿을 수 있습니다. 먼저 ./omx skill park --set $set 를 실행하세요(끄기 순서: park → stop)."
+                        warn "  비상 정지라면 그대로 끄되 팔로워를 손으로 받치세요." ;;
+                esac
+            done
+            [ -n "$sets" ] || warn "경고: 켠 세트를 알 수 없어 park 자세를 확인하지 못했습니다. 끄면 팔이 처질 수 있습니다."
+            confirm "끄려면"
+        else
+            say "프로그램을 끄면 팔로워에 힘이 풀립니다. 팔로워 그리퍼를 테이블에 내려놓으세요."
+            confirm "내려놓았으면"
+        fi
     fi
     local gate_left=""
     if running "$CYCLO"; then
@@ -730,7 +791,7 @@ cmd_stop() {
         stop_pid "$CYCLO" "$RUN/cyclo.pid"
     fi
     if running "$ROBOT"; then
-        rexec pkill -INT -f 'scripts/pose\.py' 2>/dev/null
+        rexec pkill -INT -f 'scripts/(pose|arm_skill)\.py' 2>/dev/null
         # The panel's read-only ROS view (scripts/ui_bridge.py); the panel starts it again with Zenoh.
         rexec sh -c "pkill -INT -f '$RUN/ui_bridge[.]py'; rm -f $RUN/ui_bridge.pid $RUN/ui_bridge.key" 2>/dev/null
         stop_pid "$ROBOT" "$RUN/monitor.pid"
@@ -799,6 +860,7 @@ main() {
         joints) shift; cmd_joints "$@" ;;
         monitor) shift; cmd_monitor "$@" ;;
         pose)   shift; cmd_pose "$@" ;;
+        skill)  shift; cmd_skill "$@" ;;
         cameras) shift; cmd_cameras "$@" ;;
         panel)  shift; cmd_panel "$@" ;;
         ""|help|-h|--help) usage ;;

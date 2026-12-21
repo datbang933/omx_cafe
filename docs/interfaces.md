@@ -25,3 +25,23 @@
 - 학습 정책은 스스로 끝났다고 알리지 않는다. 완료 판정(시간 제한 / 카메라 판정)을 OMX가 할지 미정 (전체 통제 담당과)
 - 정책(학습 모델) 행동 토픽: **`/<세트>/policy/joint_trajectory`** (trajectory_msgs/JointTrajectory), 한 팔에서는 `/left/policy/joint_trajectory`. 2026-12-19 사용자 확정. 정책 명령 관문이 범위 검사 후 `/<세트>/leader/joint_trajectory`로 넘긴다. 전체 통제 담당에게 공유 필요(정책을 켜고 끄는 방법은 미정). 근거: plan/2026-12-19-ice-to-cup-pi05.md P1c
   - 주의(P1c 구현): 리더로 녹화할 때는 이 토픽에 **정책이 아니라 리더 명령**이 흐른다(`policy_record_relay.py`가 복사. Cyclo가 녹화와 추론에 같은 행동 토픽을 쓰기 때문). 정책 추론은 `./omx start <세트> --no-leader`일 때만 관문을 거쳐 팔로워로 간다. 전체 통제가 이 토픽을 "정책 출력"으로 읽으면 안 된다. 전체 통제 담당에게 알릴 것.
+- RUA 방식(plan/2026-12-21-rua-pick-place.md): 고수준 Claude Code(판단·계획)가 저수준 도구(팔 관절·그리퍼: `state`, `move_to`, `move_joints`, `open`/`close`/`grip`, `home`)와 감각 도구(`look`, `locate`)를 부른다. 전체 통제가 OMX에 무엇을 보낼지(자연어 "큐브를 컵에 넣어" / 작업 ID / 저수준 도구 직접) 미정 (전체 통제 담당과). 도구 입출력은 R2 뒤에 여기 적는다.
+- 좌표계: OMX 내부는 세트 베이스 기준(mm, 한 팔). 원점 = 1번 관절 축과 팔이 선 면의 교점, x = joint1이 0일 때 팔이 향하는 쪽, y = 왼쪽, z = 위(`omx/scripts/arm_ik.py`, R1). 전체 통제·두산·Pinky Pro와 공통 작업대 좌표계를 쓸지 미정 (전체 통제 담당과).
+
+## RUA 저수준 도구 (OMX 내부, 2026-12-21 R2 구현, 실제 팔 미검증)
+
+명령 `./omx skill <명령> ... [--set <세트>] [--dry-run]`, 출력 JSON 한 줄(`ok`, `cmd`, `set`, `dry_run`, `exit`, 실패 시 `error{code, reason, detail}`). 좌표는 위 "좌표계"의 세트 베이스 mm.
+
+| 명령 | 입력 | 팔 |
+|---|---|---|
+| state | 없음 → 관절, 손끝 mm, 그리퍼, 관문 상태 | 없음 |
+| look | 없음 → 카메라별 사진 경로 | 없음 |
+| move_to | X Y Z mm, `--pitch`(기본 90 = 위에서 수직), `--yaw`/`--roll`, `--speed` | 있음 |
+| move_by | DX DY DZ mm (한 번 30 mm 이하) | 있음 |
+| move_joints | Q1..Q5 rad | 있음 |
+| open / close / grip F | F 0(닫힘)~1(열림) | 그리퍼 |
+| home | 없음 (손끝 180, 0, 150 mm) | 있음 |
+
+- 종료 코드: 0 성공, 1 안전 검사 거부, 2 인자·설정 오류, 3 준비 안 됨(관문 꺼짐·막힘 등, 안 움직임), 4 보내는 중 실패.
+- 발행 `/<세트>/policy/joint_trajectory` → 관문 → `/<세트>/leader/joint_trajectory`. `./omx start <세트> --no-leader`일 때만 동작.
+- 전체 통제에 이 도구들을 그대로 보일지, "큐브를 컵에 넣어" 같은 작업 하나만 보일지: 미정 (전체 통제 담당과). 기획 제안: 밖에는 작업 단위만, 이 도구는 OMX 안의 고수준(Claude)만 쓴다.

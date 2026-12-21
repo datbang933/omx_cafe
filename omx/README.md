@@ -208,6 +208,50 @@ poses:
   wait: ...
 ```
 
+## 저수준 도구 (한 팔)
+
+고수준 계획(Claude)이 부르는 팔·그리퍼 명령이다(`docs/plan/2026-12-21-rua-pick-place.md` R2). 결과는 JSON 한 줄, 실패는 `error`(code, reason, detail)와 종료 코드로 돌려준다.
+
+```bash
+./omx skill state                  # 관절 값, 손끝 위치(mm), 그리퍼, 관문 상태
+./omx skill look                   # 카메라마다 최신 영상을 파일로 (팔 안 움직임)
+./omx skill move_to 200 0 40       # 손끝을 베이스 좌표 (x, y, z) mm로. --pitch 90(수직, 기본) --yaw 도 | --roll rad
+./omx skill move_by 0 0 -10        # 지금 손끝에서 상대 이동. 한 번에 최대 30 mm
+./omx skill move_joints 0 0.2 0.3 1.2 0   # joint1~5 rad, 그리퍼는 그대로
+./omx skill open | close | grip 0.5      # grip: 0 = 닫힘, 1 = 열림
+./omx skill home
+./omx skill park                   # 끄기 전에: 그리퍼 닫기 → 위로 → 접은 자세
+./omx skill move_to 200 0 40 --dry-run   # 보내지 않고 궤적과 검사 결과만
+```
+
+**끄기 순서: `./omx skill park` → `./omx stop`.** 리더 없이 켠 팔로워는 끄는 순간 힘이 빠져 처진다. 낮은 자리에서 끄면 그리퍼가 작업대에 닿는다(R3에서 벌어진 그리퍼가 카펫에 처박힘).
+- `park`: 그리퍼를 닫고(`park.close_gripper`, 쥔 물체는 쥔 채), 손끝을 작업대 면 위 `park.lift_mm`까지 곧장 올린 뒤(이미 높으면 생략, 못 올리면 `home`), `park.q_rad`로 접는다. 접은 자세는 꺼진 쉬는 자세(joint2 -1.80, joint3 1.73, joint4 1.59) 바로 옆이라 꺼도 약 0.1 rad만 내려앉는다. 이미 park(쉬는 자세 포함)면 아무것도 보내지 않는다.
+- park 끝점은 작업 공간 상자를 보지 않는다. 경로의 관절 한계·작업대 검사는 그대로이고, 팔·손가락은 베이스 좌표 z `park.floor_mm` 위(팔이 선 판)여야 한다. 접은 자세는 `model.py` 캡슐로 손과 몸통이 겹치므로(쉬는 자세 59.6 mm, park 48.6 mm), 겹침은 경로 끝에서만 생겨 park 쪽으로만 늘어야 하고 `park.max_self_overlap_mm`을 넘지 않아야 한다(쉬는 자세에서 나올 때 규칙의 반대).
+- `./omx stop`: 리더 없이 켰으면 팔로워가 park(joint2~4가 `park.tolerance_rad` 안)인지 읽어 보고, 아니면 경고를 보인 뒤 확인을 받는다. 막지는 않는다(비상 정지). 리더 모드는 전과 같다.
+
+**처짐 보정 (`correct`, move_to·move_by):** 도착 뒤 팔이 멈추기를 기다려(`correct.settle_s`) 측정 관절의 손끝(FK)과 목표의 차이를 잰다. `correct.threshold_mm`(3 mm)보다 크면 보내는 목표를 그 차이만큼 반대로 옮겨 다시 보낸다(최대 `correct.max_rounds` 2번). 한 번 옮길 양이 `correct.max_step_mm`(20 mm)를 넘으면 보내지 않는다. 옮긴 목표도 상자·관절 한계·경로 검사를 다시 거치고, 거부되면 보내지 않는다. 결과 JSON의 `correction`: `error_before_mm`, `error_after_mm`, `rounds`, `status`(ok, max_rounds, too_large, refused, off), `history`. 끄려면 `correct.enabled: false` 또는 `--no-correct`.
+- **이 보정은 관절이 무게로 덜 가는 것(관절 추종 처짐)만 고친다.** 측정 관절 값으로 계산한 손끝을 목표에 맞추므로, 모델과 실제 팔의 차이(관절 0점, 링크 길이, 팔이 선 높이)는 보이지 않고 고쳐지지 않는다. R3 P1에서 자로 잰 손끝은 FK보다 앞으로 약 14 mm, 아래로 약 13 mm 더 나가 있었다. 이 차이는 R4 카메라 보정이나 높이 실측으로 따로 다룬다.
+- 보정 뒤 `move_by`는 옮긴 목표가 아니라 원래 목표에서 잰다(지난 명령의 `goal_mm`을 `/tmp/omx/skill_<세트>.json`에 둔다).
+- 도착 판정은 전처럼 관절 rad(`arrive.tolerance_rad`)로 한다. 결과에 손끝 오차 `tcp_error_mm`, `tcp_error_xyz_mm`도 적는다(보고만).
+
+- 세트가 하나면 그 세트, 여럿이면 `--set <세트>`. 좌표는 그 세트 팔의 베이스 좌표(`scripts/arm_ik.py`)다.
+- 팔을 움직이는 명령은 `./omx start <세트> --no-leader`로 켠 뒤에만 된다. 목표는 `/<세트>/policy/joint_trajectory`로 나가 정책 명령 관문을 거친다. 관문이 꺼져 있거나(리더 모드) 막혀 있거나, 다른 프로그램이 같은 팔에 명령을 보내면 아무것도 보내지 않고 실패한다.
+- 보내기 전에 검사한다: 목표 손끝이 작업 공간 상자 안인지, 관절 한계(`configs/dual_arm.yaml`), 이동 경로 중간 자세마다 팔과 손가락 포락이 작업대 면 위에 있는지와 손이 몸통에 닿지 않는지. 관절 속도는 `move.joint_speed`를 넘지 않게 시간을 맞춘다. 궤적 뒤 `arrive.timeout_s` 안에 도착하지 않으면 실패다. 닫는 그리퍼가 물체에 막혀 멈추면 `gripper_blocked: true`로 성공이다.
+- 안전 값은 `configs/skill.example.yaml`(바꾸려면 `configs/skill.yaml`로 복사). 모두 출발값이다. 이 PC의 `configs/skill.yaml`은 `table.z_mm: -13`이다: 팔 베이스가 13 mm 판 위에 있고 작업 면(카펫)은 그 아래다. 상자 z(작업대 면 위 10~200 mm)와 팔·손가락 여유(면 위 3 mm)는 이 값을 따른다. move_to의 z는 베이스 좌표라, 카펫 위 10 mm는 z = -3이다.
+- 종료 코드: 0 성공, 1 안전 검사 거부(안 보냄), 2 인자·설정 오류, 3 준비 안 됨(관문·관절 상태·다른 명령; 안 움직임), 4 보내는 중 실패(관문 정지, 도착 못 함).
+- `look` 사진은 로봇 컨테이너의 `/workspace/omx-data/look/`에 저장되고, `host_path`가 이 PC의 경로다.
+- ROS 기록은 로봇 컨테이너의 `/tmp/omx/skill.log`.
+
+## 에이전트 실행부 (Claude API)
+
+Claude 에이전트(계획·동작·평가·회고)가 위 저수준 도구를 불러 작업을 한다(`docs/plan/2026-12-21-rua-pick-place.md` A0). 설치, **API 키 넣기**(키 값은 채팅에 붙이지 않는다), 실행, 기록은 [agent/README.md](agent/README.md). 설정은 `configs/agent.example.yaml`(바꾸려면 `configs/agent.yaml`로 복사).
+
+```bash
+omx/agent/.venv/bin/python omx/agent/rua_agent.py run --profile R8a   # 저장소 루트에서, ./omx start <세트> --no-leader 뒤
+```
+
+시험: `python3 -m pytest -q scripts/test omx_collision_guard/test ui/test learning/test agent/test`
+
 ## 조작판
 
 ```bash
@@ -223,13 +267,14 @@ poses:
 | `./omx setup` | 소프트웨어를 받고 컨테이너를 시작한다 |
 | `./omx ports` | 보드와 카메라를 찾아 `configs/sets.yaml`에 적는다 |
 | `./omx start [세트...]` | Zenoh, 카메라, 팔, 모터 상태 기록을 켜고 웹 화면을 연다. `--no-leader`는 리더 없이 팔로워만 켜고, `--guard`는 두 세트일 때 충돌 방지를 켜고(기본은 꺼짐), `--no-ui`는 웹 화면을 생략하고, `--no-monitor`는 모터 상태 기록을 켜지 않는다 |
-| `./omx stop` | 전부 끈다 |
+| `./omx stop` | 전부 끈다. 리더 없이 켰으면 먼저 `./omx skill park`(아니면 경고 뒤 확인) |
 | `./omx status` | 지금 무엇이 켜져 있는지 보여 준다 |
 | `./omx ui` | 웹 화면만 다시 연다 |
 | `./omx guard` | 팔이 꺼진 상태에서 팔로워의 위치와 두 팔 사이 간격을 보여 준다 |
 | `./omx monitor` | 모터 상태 기록을 지켜본다. 주기마다 한 줄을 보이고 경보와 기록 끊김을 크게 알린다 |
 | `./omx joints [세트...]` | 팔이 꺼진 상태에서 네 팔의 관절 값, 1번 관절 판정, 공급 전압을 읽기만 해서 보여 준다. `--once`는 한 번만 읽는다 |
 | `./omx pose <이름>` | 두 팔로워를 `configs/poses.yaml`의 자세로 한 팔씩 옮긴다. `--no-leader --guard`로 켠 뒤 쓴다 |
+| `./omx skill <명령>` | 한 팔 저수준 도구(state, look, move_to, move_by, move_joints, open, close, grip, home, park). JSON 한 줄. 움직이는 명령은 `--no-leader`로 켠 뒤 ([저수준 도구](#저수준-도구-한-팔)) |
 | `./omx cameras` | 팔 없이 Zenoh와 카메라만 켠다. 카메라 위치를 맞출 때 쓰고, 그 뒤 `./omx start`는 카메라를 다시 켠다 |
 | `./omx panel` | 브라우저 조작판(`http://localhost:7070`)을 연다. 녹화·변환·학습·추론까지 한다 ([ui/README.md](ui/README.md)) |
 
