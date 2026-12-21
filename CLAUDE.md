@@ -5,4 +5,4 @@
 @docs/HANDOFF.md
 
 - 단계 목록: docs/ROADMAP.md / 다른 파트와 맞출 것: docs/interfaces.md / OMX 사용법: omx/README.md
-- 단계를 끝내면 docs/ROADMAP.md와 HANDOFF.md의 「지금 상태」를 고친다.
+- 단계를 끝내면 docs/ROADMAP.md, HANDOFF.md의 「지금 상태」, README.md의 「진행 상황」 표와 퍼센트를 고친다.
