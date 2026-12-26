@@ -9,6 +9,8 @@
                  the gripper a little over the cup (pick.release in configs/skill.yaml: taught = go to release).
                  --count N: N cubes one after the other, a new photo for each, never low over the others.
                  --stacked 2: two cubes standing on each other, the upper one first (STACKED below).
+                 --piles P: P piles of --high cubes, --take N of them; --piles rest goes on where that stopped.
+                 Every pick compares the cup before and after: nothing changed in it stops the run.
     stack        the same start with two cubes on the mat: one is put on top of the other (docs/plan S1).
 
 What is fitted is the COMMAND, as replay sends it: the sag under load is inside the taught values, so no true
@@ -18,6 +20,7 @@ as it was when taught.
 
 Files in --dir (outside git): <set>.cube.json, replaced or deleted spots in <set>.cube.history.jsonl,
 pictures in <set>.cube/, one line per pick in <set>.pick.jsonl, per stack in <set>.stack.jsonl.
+<set>.pick_result.json: what the last pick did and what is left (class Result), read by --piles rest and by callers.
 """
 from __future__ import annotations
 
@@ -63,6 +66,11 @@ CUP_R_PX = (40, 70)     # its radius (2026-12-26: 54)
 CUP_SCORE = 0.8         # likeness of the ring; 0.93 or more in every picture of 2026-12-26 with the cup in it
 CUP_MOUTH_MM = 90.0
 MAX_COUNT = 3
+# A cube fell into the cup: pixels within CUP_IN_PX of the middle of its mouth that differ by more than CUP_GREY.
+# 2026-12-26: five cubes that landed changed 684 to 1072 of them, the same cup in two photos of one run 0, turned or
+# moved by hand between runs up to 170. Between the two limits: told and recorded only.
+CUP_IN_PX, CUP_GREY, CUP_SAME, CUP_CHANGED = 40, 40, 60, 350
+PILE_MOVED_MM, TAKEN_MOVED_MM = 5.0, 8.0    # a pile may be this far from where it was; the one just taken from (rough height)
 CUBE_MM = 23.0
 BESIDE_MM, OVER_MM = 8.0, 10.0  # the hand keeps this much sideways from another cube, or passes this much over its top
 MOVE_CM = 15             # how far a cube is tried elsewhere for the advice
@@ -604,6 +612,24 @@ class Cup:
         _, best, _, at = cv2.minMaxLoc(np.where(np.isfinite(like) & (like <= 1.001), like, -1.0))
         return [at[0] - self.corner[0], at[1] - self.corner[1]] if best >= CUP_SCORE else None
 
+    def changed(self, before, after) -> int | None:
+        """Pixels inside the mouth that differ, at the best of small shifts; None when the cup is not found in both."""
+        shifts, reach = [self.shift(i) for i in (before, after)], CUP_IN_PX + 6
+        if None in shifts:
+            return None
+        parts = []
+        for image, (right, down) in zip((before, after), shifts):
+            u, v = self.at[0] + right, self.at[1] + down
+            part = grey(image)[max(v - reach, 0):v + reach + 1, max(u - reach, 0):u + reach + 1]
+            if part.shape != (2 * reach + 1,) * 2:
+                return None
+            parts.append(cv2.GaussianBlur(part, (0, 0), 1.2).astype(np.float32))
+        n = 2 * reach + 1
+        inside = np.hypot(*np.mgrid[-reach + 2:reach - 1, -reach + 2:reach - 1]) <= CUP_IN_PX
+        old = parts[0][2:-2, 2:-2]
+        return min(int((np.abs(parts[1][2 + y:n - 2 + y, 2 + x:n - 2 + x] - old)[inside] > CUP_GREY).sum())
+                   for y in range(-2, 3) for x in range(-2, 3))
+
     def outside(self, image, cubes) -> list[dict]:
         """The cubes that do not lie in the cup (its taught place when it is not recognised now)."""
         if self.ring is None:
@@ -790,12 +816,13 @@ class Mat:
         return np.clip(np.atleast_2d(xy) @ self.plane[:2] + self.plane[2], *self.range)
 
 
-def beside_mm(legs, poses, other_xy, mat, high=CUBE_MM, last='above_cup') -> tuple[float, str]:
+def beside_mm(legs, poses, other_xy, mat, high=CUBE_MM, last='above_cup', up=0.0) -> tuple[float, str]:
     """(mm, leg): how close the hand, or the cube in it, comes sideways to another cube while it is not over it.
 
     Everything is in the frame of the commands, as the fit is: other_xy is where the hand would be sent to grasp
     the other cube, mat a Mat. A cube ends CUBE_MM over the mat; the one in the hand starts at the mat. poses None:
-    a leg with nothing in the hand. high: of what stands there. last: the leg the cube is held to."""
+    a leg with nothing in the hand. high: of what stands there. last: the leg the cube is held to. up: the cube in
+    the hand was taken this much over the mat."""
     def points(qs, frame, pts):
         return (arm_ik.model.frames(arm_ik._BASE_T, qs)[:, frame] @ pts.T).transpose(0, 2, 1)[..., :3] * 1000.0
 
@@ -803,7 +830,7 @@ def beside_mm(legs, poses, other_xy, mat, high=CUBE_MM, last='above_cup') -> tup
     if poses is not None:
         g = [*poses['grasp']['command'][:sk.ARM_N], 0.0]
         x, y, _ = arm_ik.fk(g)['tcp_mm']
-        bottom = float(mat((x, y))[0])
+        bottom = float(mat((x, y))[0]) + up
         r = CUBE_MM / math.sqrt(2.0)
         ring = np.array([(x + r * math.cos(a), y + r * math.sin(a), z, 1000.0) for a in np.arange(8) * math.pi / 4
                          for z in (bottom, bottom + CUBE_MM)]) / 1000.0
@@ -926,12 +953,163 @@ class Several:
             f'사진 기준으로 {advice} 옮기세요' if advice else f'지금 가르친 범위 안에서는 큐브 {len(cubes)}개를 놓을 자리를 찾지 못했습니다. 개수를 줄이세요'))
 
 
+class Piles(Several):
+    """Several piles of one or two cubes: piles as cubes of find_cubes with the place on the mat (under) and 'high'."""
+
+    def __init__(self, spots, cup_xy, single, upper):
+        super().__init__(spots, cup_xy, single)
+        self.upper, self.tops = upper, {}
+
+    def top(self, pile):
+        """{'poses', 'legs'} for the cube on top, or the error that says why it cannot be taken even alone."""
+        if pile['high'] == 1:
+            return self.one(pile)
+        key = (pile['u'], pile['v'], pile['angle'])
+        if key not in self.tops:
+            low = self.one(pile)
+            try:
+                self.tops[key] = low if isinstance(low, sk.SkillError) else dict(zip(('poses', 'legs'), self.upper(low['poses'])))
+            except sk.SkillError as exc:
+                self.tops[key] = exc
+        return self.tops[key]
+
+    def room(self, pile, other) -> tuple[float, str]:
+        """beside_mm of taking the top of pile with other standing there."""
+        key = tuple((c['u'], c['v'], c['angle'], c['high']) for c in (pile, other))
+        if key not in self.pairs:
+            a = self.top(pile)
+            self.pairs[key] = beside_mm(a['legs'], a['poses'], self.xy((other['u'], other['v'])), self.mat,
+                                        CUBE_MM * other['high'], up=CUBE_MM * (pile['high'] - 1))
+        return self.pairs[key]
+
+    def best(self, piles) -> tuple[float, list[int]]:
+        """(mm, piles by number in the order to take from) with the most room at its tightest cube: all orders are
+        compared, pile by pile and upper cubes first among them. Equal ones: stay at a pile, then nearest to the cup."""
+        far = [float(np.hypot(*(self.xy((p['u'], p['v'])) - self.cup_xy))) for p in piles]
+        known: dict = {}
+
+        def go(high, n, last):
+            if n == 0:
+                return (math.inf, 0, 0.0), []
+            if (high, n, last) not in known:
+                options = []
+                for i, h in enumerate(high):
+                    if h:
+                        now = [{**p, 'high': k} for p, k in zip(piles, high)]
+                        mm = min([self.room(now[i], o)[0] for j, o in enumerate(now) if j != i and o['high']], default=math.inf)
+                        (rest, turns, way), order = go((*high[:i], h - 1, *high[i + 1:]), n - 1, i)
+                        options.append(((min(mm, rest), turns - (last is not None and i != last), way - far[i] * n), [i, *order]))
+                known[high, n, last] = max(options, key=lambda o: o[0])
+            return known[high, n, last]
+        high = tuple(p['high'] for p in piles)
+        (mm, *_), order = go(high, sum(high), None)
+        return mm, order
+
+    def plan_order(self, piles, say) -> list[int]:
+        """The order for all cubes, or CubeError, also when only some are taken now: the rest is for the next time."""
+        for p in piles:
+            for high in range(p['high'], 0, -1):
+                got = self.top({**p, 'high': high})
+                if isinstance(got, sk.SkillError):
+                    raise CubeError(f'더미 ({p["u"]:.0f}, {p["v"]:.0f}) 의 {high}단째를 집을 수 없습니다: {got.detail}')
+        mm, order = self.best(piles)
+        if mm < BESIDE_MM:
+            now, why = [dict(p) for p in piles], ''
+            for i in order:
+                near = [(*self.room(now[i], o), o) for o in now if o is not now[i] and o['high']]
+                if near and min(near, key=lambda n: n[0])[0] < BESIDE_MM:
+                    room, leg, o = min(near, key=lambda n: n[0])
+                    why = f'({now[i]["u"]:.0f}, {now[i]["v"]:.0f}) 을 집으면 {leg} 에서 옆 더미 ({o["u"]:.0f}, {o["v"]:.0f}) 와 {room:.0f} mm 까지 가까워짐'
+                    break
+                now[i]['high'] -= 1
+            raise CubeError(f'안전하게 집을 순서가 없습니다(필요 {BESIDE_MM:.0f} mm). {why}. docs/cube-layout.md 의 더미 자리대로 놓으세요')
+        say('  순서: ' + ' → '.join(f'({piles[i]["u"]:.0f}, {piles[i]["v"]:.0f})' for i in order)
+            + f'. 옆 더미와 가장 가까운 거리 {"충분" if math.isinf(mm) else f"{mm:.0f} mm"}')
+        return order
+
+
+class Known:
+    """What stands on the mat: 'piles' with the place on the mat and 'high', None until the first photo."""
+
+    def __init__(self, count, high, piles=None):
+        self.count, self.high, self.piles = count, high, piles
+
+    @property
+    def left(self) -> int:
+        return self.count * self.high if self.piles is None else sum(p['high'] for p in self.piles)
+
+    def see(self, image, cup, xy, taken=None) -> list[dict]:
+        """The piles as they stand in this photo. CubeError when they are not as many as known, or not where they were.
+        taken: the number of the pile a cube was just taken from (already counted down)."""
+        cubes = expect_cubes(image, cup, self.count if self.piles is None else len(self.piles), taken is not None)
+        if self.piles is None:
+            new = [{**(under(c) if self.high == 2 else c), 'seen': [c['u'], c['v']], 'high': self.high} for c in cubes]
+            self.piles = sorted(new, key=lambda c: c['v'])
+            return self.piles
+        out = []
+        for i, p in enumerate(self.piles):
+            here = [{**(under(c) if p['high'] == 2 else c), 'seen': [c['u'], c['v']], 'high': p['high']} for c in cubes]
+            far = [float(np.hypot(*(xy((c['u'], c['v'])) - xy((p['u'], p['v']))))) for c in here]
+            k = int(np.argmin(far))
+            if far[k] > (TAKEN_MOVED_MM if i == taken else PILE_MOVED_MM):
+                raise CubeError(f'더미 ({p["u"]:.0f}, {p["v"]:.0f}) 가 있던 자리에서 {far[k]:.0f} mm 벗어나 보입니다. 밀렸거나 무너졌는지 보세요')
+            out.append({**here[k], 'from_mm': round(far[k], 1)})
+            cubes.pop(k)
+        self.piles = out
+        return out
+
+    def took(self, i) -> int | None:
+        """One cube less on pile i. Its number, None when it is gone."""
+        self.piles = [{**p, 'high': p['high'] - (k == i)} for k, p in enumerate(self.piles)]
+        if self.piles[i]['high']:
+            return i
+        del self.piles[i]
+        return -1
+
+
+class Result:
+    """<set>.pick_result.json, for whoever called ./omx cube pick: written at the start, after every cube, at the end."""
+
+    def __init__(self, folder, set_name, keep):
+        self.path, self.keep = os.path.join(folder, f'{set_name}.pick_result.json'), keep
+        self.data = {'state': 'running', 'ok': False, 'exit': None, 'set': set_name, 'started': time.strftime('%Y-%m-%d %H:%M:%S'),
+                     'asked': None, 'placed': 0, 'unsure': 0, 'left': None, 'piles': [], 'resumable': False, 'moved': False,
+                     'warnings': [], 'error': None}
+
+    def last(self) -> dict:
+        try:
+            with open(self.path, encoding='utf-8') as f:
+                old = json.load(f)
+            piles = [{**{k: float(p[k]) for k in ('u', 'v')}, 'high': p['high']} for p in old['piles']]
+            if piles and not old['resumable'] or not piles and old['state'] != 'done' or any(p['high'] not in (1, 2) for p in piles):
+                raise CubeError('앞 실행이 중간에 멈춰 남은 더미를 믿을 수 없습니다. 더미를 다시 쌓고 --piles <더미 수> 로 시작하세요')
+        except FileNotFoundError:
+            raise CubeError('앞 실행의 기록이 없습니다. --piles <더미 수> 로 시작하세요') from None
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            raise CubeError(f'{self.path} 를 읽지 못했습니다({exc}). --piles <더미 수> 로 시작하세요') from None
+        if not piles:
+            raise CubeError('앞 실행이 남긴 더미가 없습니다. 더미를 쌓고 --piles <더미 수> 로 시작하세요')
+        return {**old, 'piles': piles}
+
+    def write(self, **new):
+        self.data.update(new)
+        if self.keep:
+            os.makedirs(os.path.dirname(self.path), exist_ok=True)
+            with open(self.path + '.tmp', 'w', encoding='utf-8') as f:
+                json.dump(self.data, f, ensure_ascii=False)
+            os.replace(self.path + '.tmp', self.path)
+
+    def stands(self, known):
+        if known is not None and known.piles is not None:
+            self.write(left=known.left, resumable=True, piles=[{**{k: round(p[k], 1) for k in ('u', 'v')}, 'high': p['high']} for p in known.piles])
+
+
 def expect_cubes(image, cup, want, after=False) -> list[dict]:
     cubes = cup.outside(image, find_cubes(image))
     if len(cubes) != want:
         where = ', '.join(f'({c["u"]:.0f}, {c["v"]:.0f})' for c in cubes) or '없음'
         raise CubeError(f'컵 밖에 큐브가 {want}개 있어야 하는데 {len(cubes)}개 보입니다: {where}. '
-                        + ('방금 옮긴 큐브가 컵에 들어갔는지, 다른 큐브가 움직였는지 보세요' if after else '개수(--count)가 맞는지, 팔이나 손이 가리지 않는지 보세요'))
+                        + ('방금 옮긴 큐브가 컵에 들어갔는지, 다른 큐브가 움직였는지 보세요' if after else '개수(--count, --piles)가 맞는지, 팔이나 손이 가리지 않는지 보세요'))
     return cubes
 
 
@@ -981,32 +1159,65 @@ def run_pick_legs(link, legs, held, cfg, state_dir, set_name, say, ref) -> list[
     return done
 
 
-def pick(args, link, store, limits, max_step, cfg, say, out) -> None:
-    count = args.stacked or args.count
-    if count == 1:
-        return pick_one(args, link, store, limits, max_step, cfg, say, out)
-    out.update(count=count, placed=0, picks=[], **({'stacked': True} if args.stacked else {}))
+def pick(args, link, store, limits, max_step, cfg, say, out, result) -> None:
+    known = None
+    if args.piles is not None:
+        # Kept in the file until something is sent: a refusal does not lose the piles of the last run.
+        known = Known(0, 0, result.last()['piles']) if args.piles == 'rest' else Known(args.piles, args.high)
+        result.stands(known)
+        count = known.left if args.take is None else args.take
+        if count > known.left:
+            raise CubeError(f'{count}개를 넣으라고 했는데 더미에는 {known.left}개뿐입니다')
+        out['piles'] = args.piles
+    else:
+        count = args.stacked or args.count
+    result.write(asked=count)
+    one = count == 1 and known is None
+    if one:
+        entries = [out]
+    else:
+        out.update(count=count, placed=0, picks=[], **({'stacked': True} if args.stacked else {}))
+        entries = out['picks']
     try:
         for i in range(count):
             if i:
                 say(f'\n===== 큐브 {i + 1}/{count} =====')
-            out['picks'].append({'cube_no': i + 1, 'ok': False, 'time': time.strftime('%Y-%m-%d %H:%M:%S')})
-            pick_one(args, link, store, limits, max_step, cfg, say, out['picks'][-1],
-                     1 if args.stacked else count - i, bool(args.stacked) and i == 0)
+            if not one:
+                entries.append({'cube_no': i + 1, 'ok': False, 'time': time.strftime('%Y-%m-%d %H:%M:%S')})
+            entry = entries[-1]
+            pick_one(args, link, store, limits, max_step, cfg, say, entry, result,
+                     None if known or one else 1 if args.stacked else count - i, bool(args.stacked) and i == 0, known, count)
             if args.dry_run:
                 return
-            out['picks'][-1]['ok'] = True
-            out['placed'] = i + 1
-        say(f'큐브 {count}개를 모두 넣었습니다.')
-    except (sk.SkillError, KeyboardInterrupt):
+            entry['ok'] = True
+            result.write(placed=i + 1)
+            result.stands(known)
+            if not one:
+                out['placed'] = i + 1
+        if not one:
+            say(f'큐브 {count}개를 모두 넣었습니다.' + (f' 더미에 {known.left}개 남았습니다.' if known and known.left else ''))
+    except (sk.SkillError, KeyboardInterrupt) as exc:
         if not args.dry_run:
-            say(f'큐브 {count}개 중 {out["placed"]}개를 넣고(사진으로 확인) 멈춥니다. 재시도하지 않습니다.')
+            entry = entries[-1] if entries else {}
+            if entry.get('in_cup'):                     # what went wrong came after it
+                result.write(placed=result.data['placed'] + 1)
+                if not one:
+                    out['placed'] += 1
+            elif entry.get('sent'):
+                extra = getattr(exc, 'extra', {})
+                steps = [d['step'] for d in entry.get('done') or extra.get('done', [])] + [extra.get('failed_step')]
+                result.write(unsure=int(isinstance(exc, KeyboardInterrupt) or 'release' in steps))
+            if entry.get('sent'):
+                result.write(resumable=False)
+            if not one:
+                say(f'큐브 {count}개 중 {out["placed"]}개를 넣고(사진으로 확인) 멈춥니다. 재시도하지 않습니다.')
         raise
 
 
-def pick_one(args, link, store, limits, max_step, cfg, say, out, left=None, upper=False) -> None:
-    """One cube into the cup. left: cubes that must lie outside the cup now, None: one cube, the cup is not looked into.
-    upper: the one cube seen is a stack of two; its upper cube is taken, and both picks are checked before."""
+def pick_one(args, link, store, limits, max_step, cfg, say, out, result, left=None, upper=False, known=None, count=1) -> None:
+    """One cube into the cup. left: cubes that must lie outside the cup now, None: one cube, those in the cup are not told apart.
+    upper: the one cube seen is a stack of two; its upper cube is taken, and both picks are checked before.
+    known: piles (Known), of which the best top is taken; count: how many a dry run goes through."""
     spots = usable_spots(store)
     taught = tr.load_poses(args.dir, store.set)
     missing = [n for n in ('lift', 'above_cup', 'release') if n not in taught]
@@ -1021,8 +1232,8 @@ def pick_one(args, link, store, limits, max_step, cfg, say, out, left=None, uppe
     else:
         measured, ready = sk.preflight(link, cfg), True
     cup, limit = Cup(store, spots, taught), cfg['pick']['cup_moved_px']      # the picture is of the taught place
-    if left is not None and cup.ring is None:
-        raise CubeError(f'기준 사진 {cup.name} 에서 컵을 찾지 못해 컵 안의 큐브를 가려낼 수 없습니다. --count, --stacked 없이 하나씩 하세요')
+    if (known or left is not None) and cup.ring is None:
+        raise CubeError(f'기준 사진 {cup.name} 에서 컵을 찾지 못해 컵 안의 큐브를 가려낼 수 없습니다. --count, --stacked, --piles 없이 하나씩 하세요')
     taught = move_above_cup(taught, limits, cfg, say, out)
 
     def several(at):
@@ -1030,7 +1241,10 @@ def pick_one(args, link, store, limits, max_step, cfg, say, out, left=None, uppe
             if upper:
                 plan_upper(poses, taught, store.clear, at, limits, max_step, cfg, args.speed)
             return plan_pick(poses, taught, store.clear, at, limits, max_step, cfg, args.speed)
-        return Several(spots, arm_ik.fk(taught['above_cup']['command'])['tcp_mm'][:2], plan)
+        cup_xy = arm_ik.fk(taught['above_cup']['command'])['tcp_mm'][:2]
+        if known:
+            return Piles(spots, cup_xy, plan, lambda poses: plan_upper(poses, taught, store.clear, at, limits, max_step, cfg, args.speed))
+        return Several(spots, cup_xy, plan)
     start, ref = None, None
     if ready:
         saved = sk.read_saved(args.state_dir, store.set)
@@ -1046,17 +1260,22 @@ def pick_one(args, link, store, limits, max_step, cfg, say, out, left=None, uppe
             first = one_leg('대기 자세', start, store.clear, sk.kept_gripper(start, limits, cfg),
                             cup_of(taught, limits, cfg), limits, max_step, cfg, speed)
             next_ref = sk.limit_creep([first], cfg, ref)
-            if cubes is not None:
-                cubes = [under(c) for c in cubes] if upper else cubes
+            if known or cubes is not None:
                 them = several(first.target)
-                them.check(cubes, lambda _: None)
+                if known:
+                    cubes = known.see(image, cup, them.xy)
+                    them.plan_order(cubes, lambda _: None)
+                else:
+                    cubes = [under(c) for c in cubes] if upper else cubes
+                    them.check(cubes, lambda _: None)
                 for c in cubes:
-                    mm, _ = beside_mm([first], None, them.xy((c['u'], c['v'])), them.mat, CUBE_MM * (2 if upper else 1))
+                    mm, _ = beside_mm([first], None, them.xy((c['u'], c['v'])), them.mat, CUBE_MM * c.get('high', 2 if upper else 1))
                     if mm < BESIDE_MM:
                         raise CubeError(f'대기 자세로 비키는 길이 큐브 ({c["u"]:.0f}, {c["v"]:.0f}) 를 낮게 지납니다. 그 큐브를 치우고 하세요')
             if args.dry_run:
                 say(f'  통과: 대기 자세로 먼저 비킴 {first.duration:.1f} s')
             else:
+                result.write(moved=True)
                 tr.run_legs(link, [first], cfg, args.state_dir, store.set, say, ref)
             start, ref = first.target, next_ref
     image = photo(link, args.camera)
@@ -1066,7 +1285,17 @@ def pick_one(args, link, store, limits, max_step, cfg, say, out, left=None, uppe
     check_camera(store, image, say)
     before = cup.check(image, limit, say)
     out['cup'] = {'reference': cup.name, 'before_px': before}
-    if left is None:
+    if known:
+        if before is None:
+            raise CubeError('사진에서 컵을 찾지 못했습니다. 여러 개를 넣을 때는 컵이 제자리에 보여야 합니다')
+        them = several(start)
+        piles = known.see(image, cup, them.xy)
+        say('  더미: ' + ', '.join(f'({p["u"]:.0f}, {p["v"]:.0f}) {p["high"]}단' for p in piles) + ' (높이를 감안한 매트 자리)')
+        order = them.plan_order(piles, say)
+        out['piles'], out['cube'], out['high'] = piles, piles[order[0]], piles[order[0]]['high']
+        others = [them.room(piles[order[0]], o)[0] for i, o in enumerate(piles) if i != order[0]]
+        out['beside_mm'] = round(min(others), 1) if others and math.isfinite(min(others)) else None
+    elif left is None:
         out['cube'] = one_cube(image)
     else:
         if before is None:
@@ -1083,10 +1312,16 @@ def pick_one(args, link, store, limits, max_step, cfg, say, out, left=None, uppe
             say(f'  ({c["u"]:.0f}, {c["v"]:.0f}) 을 집을 때 남은 큐브와 가장 가까운 거리: ' + ('낮게 지나지 않음' if math.isinf(mm) else f'{mm:.0f} mm({leg})'))
             if i == 0:
                 out['beside_mm'] = None if math.isinf(mm) else round(mm, 1)
-    todo = [out['cube']] if left is None or not args.dry_run else order * 2 if upper else order
+    if known:
+        todo, high = [], [p['high'] for p in piles]
+        for i in order[:count if args.dry_run else 1]:
+            todo.append({**piles[i], 'high': high[i]})
+            high[i] -= 1
+    else:
+        todo = [out['cube']] if left is None or not args.dry_run else order * 2 if upper else order
     for i, cube in enumerate(todo):
         poses = locate(cube, spots, say)
-        if upper and i == 0:
+        if cube.get('high') == 2 or upper and i == 0:
             poses, legs = plan_upper(poses, taught, store.clear, start, limits, max_step, cfg, args.speed)
         else:
             legs = plan_pick(poses, taught, store.clear, start, limits, max_step, cfg, args.speed)
@@ -1101,8 +1336,10 @@ def pick_one(args, link, store, limits, max_step, cfg, say, out, left=None, uppe
             say('  리더 없이 켠 상태가 아니라 큐브 위 자세부터의 경로만 검사했습니다.')
         say('검사 통과. 아무것도 보내지 않았습니다.')
         return
+    out['sent'] = True
+    result.write(moved=True, resumable=False)
     out['done'] = run_pick_legs(link, legs, {'grasp': poses['grasp']['measured'][-1], 'lift': taught['lift']['measured'][-1]}, cfg, args.state_dir, store.set, say, ref)
-    image = None
+    old, image = image, None
     try:
         image = photo(link, args.camera)
         store.picture(name.replace('.jpg', '_after.jpg'), image)
@@ -1119,12 +1356,31 @@ def pick_one(args, link, store, limits, max_step, cfg, say, out, left=None, uppe
             say(f'  컵이 이번에 밀린 거리: {cup.way(*moved)}')
         if math.hypot(*after) > limit:
             say(f'  다음 집기 전에 컵을 사진 기준 {cup.way(-after[0], -after[1])} 옮기세요')
+    changed = out['cup']['changed_px'] = None if image is None else cup.changed(old, image)
+    if changed is not None and changed <= CUP_SAME:
+        raise CubeError(f'컵 안이 놓기 전과 똑같습니다(달라진 점 {changed}개, 큐브가 들어가면 {CUP_CHANGED} 이상). 큐브가 컵 밖으로 떨어졌는지, 집게에 남았는지 보세요')
+    if changed is None or changed < CUP_CHANGED:
+        words = '컵 안을 비교하지 못했습니다' if changed is None else f'컵 안이 달라졌는지 확실하지 않습니다(달라진 점 {changed}개, 큐브가 들어가면 {CUP_CHANGED} 이상)'
+        say(f'  주의: {words}. 큐브가 들어갔는지 눈으로 보세요.')
+        result.write(warnings=[*result.data['warnings'], words])
+    else:
+        say(f'  컵 안이 달라졌습니다(달라진 점 {changed}개). 큐브가 들어간 것으로 봅니다.')
+    if known:
+        i = known.took(order[0])
+        if image is None:
+            raise CubeError('끝난 뒤 사진이 없어 남은 더미를 확인하지 못했습니다')
+        expect_cubes(image, cup, len(known.piles), after=True)
+        out['in_cup'] = True
+        known.see(image, cup, them.xy, taken=i)
+        out['after'] = known.piles
+        if known.piles:
+            say('  남은 더미: ' + ', '.join(f'({p["u"]:.0f}, {p["v"]:.0f}) {p["high"]}단, 자리 차이 {p["from_mm"]:.0f} mm' for p in known.piles))
     if left is not None and image is not None:
         rest = expect_cubes(image, cup, 1 if upper else left - 1, after=True)       # more: this one did not get into the cup
         if upper:
             out['lower_moved_mm'] = round(float(np.hypot(*(them.xy((rest[0]['u'], rest[0]['v'])) - them.xy((cube['u'], cube['v']))))), 1)
             say(f'  아래 큐브: ({rest[0]["u"]:.0f}, {rest[0]["v"]:.0f}). 어림한 처음 자리와 {out["lower_moved_mm"]:.0f} mm 차이(어림 오차 2 mm쯤 포함)')
-    say('끝. 팔은 대기 자세에서 힘을 준 채 멈춰 있습니다.' + (' 큐브를 다시 놓고 ./omx cube pick' if left is None else ''))
+    say('끝. 팔은 대기 자세에서 힘을 준 채 멈춰 있습니다.' + (' 큐브를 다시 놓고 ./omx cube pick' if left is None and not known else ''))
 
 
 # ---------------------------------------------------------------- one cube on the other
@@ -1460,7 +1716,7 @@ def records(out) -> list[dict]:
     if not out.get('picks'):
         return [out]
     whole = {k: v for k, v in out.items() if k != 'picks'}
-    done = {k: whole[k] for k in ('cmd', 'set', 'count', 'stacked') if k in whole}
+    done = {k: whole[k] for k in ('cmd', 'set', 'count', 'stacked', 'piles') if k in whole}
     *before, last = out['picks']
     return [{**done, **p} for p in before] + [{**whole, **last, 'ok': out['ok']}]
 
@@ -1490,11 +1746,22 @@ def parse_args(argv):
         if name == 'pick':
             s.add_argument('--count', type=int, choices=range(1, MAX_COUNT + 1), help='차례로 넣을 큐브 수(기본 1)')
             s.add_argument('--stacked', type=int, choices=(2,), help='위로 쌓인 큐브 두 개를 위부터 넣는다(--count 와 함께 쓰지 않는다)')
+            s.add_argument('--piles', type=lambda v: v if v == 'rest' else int(v), choices=(*range(1, MAX_COUNT + 1), 'rest'),
+                           help='더미 수. rest = 앞 실행이 남긴 더미에서 이어서')
+            s.add_argument('--high', type=int, choices=(1, 2), help='새 더미의 단수(기본 2, 모든 더미가 같아야 한다)')
+            s.add_argument('--take', type=int, metavar='N', help='더미에서 N개만 넣는다(기본 전부)')
+            s.add_argument('--json', action='store_true', help='마지막 줄에 결과를 JSON 한 줄로 쓴다')
     args = p.parse_args(argv)
     if args.cmd == 'pick':
-        if args.stacked and args.count is not None:
-            p.error('--stacked 와 --count 는 함께 쓰지 않습니다')
-        args.count = args.count or 1
+        if sum(v is not None for v in (args.stacked, args.count, args.piles)) > 1:
+            p.error('--stacked, --count, --piles 는 함께 쓰지 않습니다')
+        if args.piles is None and (args.take is not None or args.high is not None):
+            p.error('--take 와 --high 는 --piles 와 함께 씁니다')
+        if args.piles == 'rest' and args.high is not None:
+            p.error('--piles rest 의 단수는 앞 실행의 기록을 씁니다. --high 를 빼세요')
+        if args.take is not None and args.take < 1:
+            p.error('--take 는 1부터입니다')
+        args.count, args.high = args.count or 1, args.high or 2
     if args.cmd == 'teach' and args.spot is not None and args.spot < 1:
         p.error('자리 번호는 1부터입니다')
     return args
@@ -1512,11 +1779,15 @@ def make_link(set_name, motion, camera):  # pragma: no cover - needs ROS
 def run(argv, term, link_factory=make_link) -> tuple[int, dict]:
     args = parse_args(argv)
     out: dict = {'cmd': args.cmd, 'ok': False, 'time': time.strftime('%Y-%m-%d %H:%M:%S')}
-    link = None
+    link = result = code = None         # code stays None in a crash: the result file then stays at running
     moving = args.cmd in ('pick', 'stack') and not args.dry_run
     try:
         set_name, cameras = sk.set_cameras(args.set, args.sets_file)
         out['set'] = set_name
+        if args.cmd == 'pick':
+            result = Result(args.dir, set_name, not args.dry_run)
+            if args.piles == 'rest':
+                result.stands(Known(0, 0, result.last()['piles']))
         store = Store(args.dir, set_name)
         cfg = sk.load_config(set_name, args.config)
         limits, max_step, _ = sk.load_gate_values(set_name, args.gate_config)
@@ -1538,15 +1809,16 @@ def run(argv, term, link_factory=make_link) -> tuple[int, dict]:
                 raise sk.SkillError('config', f'configs/sets.yaml 에 카메라 {args.camera!r} 가 없습니다')
             link = link_factory(set_name, moving, args.camera)
             if args.cmd == 'pick':
-                pick(args, link, store, limits, max_step, cfg, term.say, out)
+                pick(args, link, store, limits, max_step, cfg, term.say, out, result)
             elif args.cmd == 'stack':
                 stack(args, link, store, limits, max_step, cfg, term.say, out)
             elif not teach(args, link, term, store, limits, max_step, cfg):
                 return sk.EXIT_REFUSED, out
-        out['ok'] = True
-        return sk.EXIT_OK, out
+        out['ok'], code = True, sk.EXIT_OK
+        return code, out
     except sk.SkillError as exc:
         out.update(exc.extra)
+        code = exc.exit_code
         out['error'] = {'code': exc.code, 'detail': exc.detail}
         term.say(f'멈춤: {exc}')
         if 'failed_step' in exc.extra:
@@ -1554,12 +1826,20 @@ def run(argv, term, link_factory=make_link) -> tuple[int, dict]:
                      f'다시 하려면 큐브를 놓고 ./omx cube {args.cmd}, 끄려면 손으로 받치고 ./omx stop')
         elif moving:
             term.say('  더 보내지 않습니다. 팔은 지금 자리에 힘을 준 채 있습니다.')
-        return exc.exit_code, out
+        return code, out
     except KeyboardInterrupt:
+        code = 130
         out['error'] = {'code': 'interrupted'}
         term.say('\n그만둡니다.' + (' 더 보내지 않습니다. 팔은 그 자리에 힘을 준 채 있습니다.' if moving else ''))
         return 130, out
     finally:
+        if args.cmd == 'pick' and code is not None:
+            result = result or Result(args.dir, out.get('set', args.set or 'unknown'), False)
+            try:
+                result.write(state='done' if code == 0 else 'stopped', ok=code == 0, exit=code, error=out.get('error'))
+            except OSError as exc:
+                term.say(f'결과를 쓰지 못했습니다: {exc}')
+            out['result'] = result.data
         if link is not None:
             try:
                 link.close()
@@ -1575,7 +1855,7 @@ def main(argv=None) -> int:
     term = tr.Terminal(os.fdopen(os.dup(1), 'w', encoding='utf-8'))
     os.dup2(2, 1)
     code, out = run(argv, term)
-    out['exit'] = code
+    out['exit'], result = code, out.pop('result', None)
     if args.cmd in ('pick', 'stack') and not args.dry_run:
         try:
             os.makedirs(args.dir, exist_ok=True)
@@ -1583,6 +1863,8 @@ def main(argv=None) -> int:
                 f.writelines(json.dumps(line, ensure_ascii=False) + '\n' for line in records(out))
         except OSError as exc:
             term.say(f'기록을 쓰지 못했습니다: {exc}')
+    if getattr(args, 'json', False):
+        term.say(json.dumps(result, ensure_ascii=False))
     return code
 
 

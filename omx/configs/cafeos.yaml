@@ -1,0 +1,27 @@
+# CafeOS 연결 노드(omx/cafeos, ./omx cafeos)의 설정. 모든 항목이 있어야 한다.
+
+ice:
+  material: MAT-010      # 공용 저장소 cafe_interfaces 의 얼음 코드
+  cube_g: 30             # 큐브 하나의 무게(2026-12-26 사용자 실측)
+  max_cubes: 2           # 한 잔에 넣는 최대 개수(2026-12-26 사용자 결정: 커피 하나당 2개). 넘으면 줄이지 않고 거절한다
+  # 요청량(g) -> 큐브 개수. 여기 없는 양은 round(g / cube_g).
+  # 보고하는 양(used)은 이 표와 상관없이 늘 실제로 넣은 개수 x cube_g 이다. 요청량에 맞춰 적지 않는다.
+  cubes_for_g:
+    100: 2               # 지금 레시피, 정상
+    80: 2                # 지금 딸기라떼, 정상
+    50: 1                # 얼음 적게(100 g 의 절반)
+    40: 1                # 얼음 적게(80 g 의 절반)
+    60: 2                # 제안한 레시피, 정상
+    30: 1                # 제안한 레시피, 얼음 적게
+
+piles:                   # 사람이 새로 채울 때의 한도(./omx cube pick --piles, --high)
+  max: 3
+  max_high: 2
+
+real:                    # 실제 팔(--real)
+  cube_timeout_s: 180    # 큐브 하나를 넣는 데 이보다 오래 걸리면 멈춘다(보통 약 50초)
+  check_timeout_s: 60    # 움직이지 않는 확인(상태, 사진)과 대기 자세로 비키기
+  clear_rad: 0.05        # 팔 관절이 모두 이 안이면 대기 자세로 본다(cube_map.py 의 AT_CLEAR_RAD 와 같다)
+  bring_timeout_s: 120   # 로봇팔이 컵을 가져오기를 기다리는 시간
+
+state_dir: ~/cafe-data/omx/cafeos   # 끝낸 작업, 남은 얼음, 오류. 가짜 팔은 fake/, 실제 팔은 real/<세트>/ 로 나뉜다

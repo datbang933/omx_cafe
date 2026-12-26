@@ -18,11 +18,14 @@
 
 | 항목 | 지금 | 누구와 |
 |---|---|---|
-| 얼음 양 | 레시피는 한 잔 100 g(딸기라떼 80 g), 우리는 큐브 2개 = **60 g**. 가짜 CafeOS는 ±10%를 벗어나면 멈춘다. 레시피를 60 g으로 바꾸자고 제안 | CafeOS, 레시피 담당 |
+| 얼음 양 | 레시피는 한 잔 100 g(딸기라떼 80 g), 우리는 큐브 2개 = **60 g**. 가짜 CafeOS는 ±10%를 벗어나면 멈춘다. **한 잔에 큐브 2개로 팀에 이야기함(2026-12-26 사용자).** 공용 저장소의 레시피 숫자(100 g → 60 g)는 아직 바뀌지 않음 | CafeOS, 레시피 담당 |
 | 얼음 적게(0.5배) | 60 g이면 큐브 1개(30 g)로 맞는다. 100 g이면 50 g이라 안 맞는다 | 같음 |
 | 컵 놓는 자리 `LOC-ASSIST-01` | OMX가 가르친 컵 자리에서 **약 7 mm 안**이어야 한다. 실제 좌표와 받침 유무 미정 | 로봇팔(두산) 담당 |
 | 얼음 채우기 | 다 쓰면 누가 어디에 놓는지 미정. 지금은 사람이 정한 자리에 놓는다 | CafeOS |
-| 통신 방식 | OMX는 Zenoh(rmw_zenoh), 공용 저장소는 정하지 않음. RMW와 `ROS_DOMAIN_ID`가 같아야 한다 | CafeOS |
+| 통신 방식 | CafeOS와 잇는 노드는 이 PC에서 ROS 2 기본 Fast DDS(`rmw_fastrtps_cpp`)로 돈다. Zenoh는 OMX 내부(컨테이너, 도메인 30)에서만 쓴다. **정함(2026-12-26, 사용자가 CafeOS 인터페이스 담당과): Fast DDS, `ROS_DOMAIN_ID` 67.** 이 PC의 `~/.bashrc`는 98이라 노드를 켤 때 67을 써야 한다. 혼자 시험할 때는 67을 쓰지 않는다. 팀 저장소 [cafe-auto-delivery-ari](https://github.com/devjunsang/cafe-auto-delivery-ari/tree/main/coffee_maker_doosan/cafe_interfaces)(비공개)의 README에 올림. 원본 cafeOS-robotics/cafe_interfaces에는 쓰기 권한이 없어 아직 없음: 다음에 원본을 다시 복사하면 사라지니 원본에도 넣어야 한다(CafeOS 담당과) | 정함 |
+| 얼음 넣기 시간 제한 | 가짜 CafeOS는 120초까지만 기다린다. 큐브 2개 집기만 약 100초라 컵 운반을 더하면 넘길 수 있다. **300초 제안** | CafeOS |
+| 비켜난 거리 | OMX 대기 자세가 두산 팔이 컵을 놓고 가져갈 만큼 떨어져 있는지 재지 않음: 미정 | 로봇팔(두산) 담당 |
+| 오류 코드 | `ICE_EMPTY`, `CUP_NOT_FOUND`, `GRIP_FAILED` 등. 목록은 `omx/cafeos/README.md` 「오류」. CafeOS에 공유 필요 | CafeOS |
 | `BRING`을 OMX가 받을 때, `DECORATE` | 하지 않음(미지원으로 실패를 돌려줌) | CafeOS |
 
 ## OMX가 지금 쓰는 ROS 2 이름 (세트 이름 left 기준)
@@ -36,7 +39,7 @@
 
 카메라는 `top`(위에서 내려다봄)과 `wrist`(그리퍼 손목) 두 대로 정함(2026-12-19). 두 팔로 늘리면 손목 카메라가 둘이 되어 세트별 이름(예: `left_wrist`)이 필요하다: 미정 (OMX 내부, 두 팔 확장 때). 다른 파트가 OMX 카메라 영상을 쓸지: 미정 (전체 통제 담당과).
 
-통신은 Zenoh(rmw_zenoh). 다른 파트와 같은 방식을 쓸지: 미정 (전체 통제 담당과).
+OMX 내부 통신은 Zenoh(rmw_zenoh). CafeOS와는 위 「통신 방식」을 따른다.
 
 ## 미정
 

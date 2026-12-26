@@ -1,4 +1,5 @@
 """R4b: cube in the top picture -> taught arm poses (scripts/cube_map.py), on a real picture and a sagging fake arm."""
+import itertools
 import json
 import math
 import os
@@ -50,6 +51,13 @@ def with_cubes(*places, angle=0.0):
 
 
 CUP = (304, 180)                                          # the cup of the real picture
+IN_CUP = [CUP, (286, 194), (322, 166), (284, 166), (322, 194), (304, 204)]     # where one cube after the other comes to lie
+
+
+def dropped(link):
+    """How often the gripper was opened over the cup so far."""
+    open_ = np.array([q[5] > CUBE + 0.05 and q[0] > 0.9 for q in link.published] or [False])     # joint 1: over the cup
+    return int((open_[1:] & ~open_[:-1]).sum())
 
 
 def cup_moved(image, right, down):
@@ -232,7 +240,7 @@ class Bench(Base):
     def arm(self, *places, cube=True, start=None, picture=None):
         link = self.alone(start, cube)
         link.name, link.pubs = 'cube_map', (['cube_map'], ['policy_gate'])
-        return give_camera(link, picture or (lambda: with_cubes(*places)))
+        return give_camera(link, picture or (lambda: with_cubes(*places, *IN_CUP[:dropped(link)])))
 
     def with_cup(self, picture=BARE):
         """As fill, the taught cup under the hand of above_cup, and its picture with the last spot."""
@@ -399,7 +407,8 @@ class Flow(Bench):
         self.assertEqual(sent['대기 자세(돌아오기)'][5], sent['release'][5])          # not wider on the way out
         self.assertEqual(list(sent)[-2:], ['대기 자세(돌아오기)', '집게 벌리기'])
         self.assertAlmostEqual(sent['집게 벌리기'][5], OPEN, places=3)
-        self.assertEqual(out['cup'], {'reference': 'spot_09.jpg', 'before_px': [0, 0], 'after_px': [0, 0], 'moved_px': [0, 0]})
+        self.assertEqual(out['cup'], {'reference': 'spot_09.jpg', 'before_px': [0, 0], 'after_px': [0, 0], 'moved_px': [0, 0], 'changed_px': out['cup']['changed_px']})
+        self.assertGreater(out['cup']['changed_px'], cm.CUP_CHANGED)
 
     def test_a_gripper_that_hardly_opens_does_not_leave_with_the_cube(self):
         self.with_cup()
@@ -506,9 +515,8 @@ class Flow(Bench):
 
     def test_a_cup_pushed_by_the_pick_is_told(self):
         self.with_cup()
-        scene = with_cubes(pixel(200, 70))
         link = self.arm(start=self.store().clear['measured'],
-                        picture=lambda: cup_moved(scene, -9 if len(link.published) > 1000 else 2, 0))
+                        picture=lambda: cup_moved(with_cubes(pixel(200, 70), *IN_CUP[:dropped(link)]), -9 if len(link.published) > 1000 else 2, 0))
         code, out, text = self.cube('pick', link=link)
         self.assertEqual(code, 0, text)
         self.assertEqual((out['cup']['before_px'], out['cup']['moved_px']), ([2, 0], [-11, 0]))
@@ -534,10 +542,9 @@ class SeveralCubes(Bench):
     def scene(self, link, order, cup=lambda dropped: (0, 0), inside=True):
         """The picture after so many releases: the cubes of order go into the cup one by one."""
         def picture():
-            open_ = np.array([q[5] > CUBE + 0.05 and q[0] > 0.9 for q in link.published] or [False])     # joint 1: over the cup
-            dropped = int((open_[1:] & ~open_[:-1]).sum())
-            image = with_cubes(*[pixel(*c) for c in order[dropped:]], *([CUP] if dropped and inside else []))
-            return cup_moved(image, *cup(dropped)) if cup(dropped) != (0, 0) else image
+            n = dropped(link)
+            image = with_cubes(*[pixel(*c) for c in order[n:]], *(IN_CUP[:n] if inside else []))
+            return cup_moved(image, *cup(n)) if cup(n) != (0, 0) else image
         return give_camera(link, picture)
 
     def standing(self, **kw):
@@ -652,7 +659,7 @@ class SeveralCubes(Bench):
         self.assertEqual((code, link.published), (1, []), text)
         link = self.standing()
         give_camera(link, lambda: with_cubes(*[pixel(*c) for c in (
-            [self.NEAR, self.FAR] if len(link.published) < 1000 else [self.FAR, (230, 230)])]))      # dropped outside
+            [self.NEAR, self.FAR] if len(link.published) < 1000 else [self.FAR, (230, 230)])], *IN_CUP[:dropped(link)]))      # dropped outside
         code, out, text = self.cube('pick', '--count', '2', link=link)
         self.assertEqual((code, out['placed'], len(out['picks'])), (1, 0, 1), text)
         self.assertIn('1개 있어야 하는데 2개', text)
@@ -681,9 +688,8 @@ class Stacked(Bench):
     def stack(self, link, place, *after):
         """The stack until the first release, then the cubes of after, one less after every other release."""
         def picture():
-            open_ = np.array([q[5] > CUBE + 0.05 and q[0] > 0.9 for q in link.published] or [False])
-            dropped = int((open_[1:] & ~open_[:-1]).sum())
-            return with_cubes(*([self.seen(place)] if not dropped else [*map(lambda c: pixel(*c), after[dropped - 1:]), CUP]))
+            n = dropped(link)
+            return with_cubes(*([self.seen(place)] if not n else [*map(lambda c: pixel(*c), after[n - 1:]), *IN_CUP[:n]]))
         return give_camera(link, picture)
 
     def test_both_go_into_the_cup(self):
@@ -744,6 +750,142 @@ class Stacked(Bench):
         link = self.stack(self.standing(cube=False), self.NEAR)
         code, out, text = self.cube('pick', '--stacked', '2', link=link)
         self.assertEqual((code, out['placed'], out['failed_step']), (1, 0, 'grasp'), text)
+
+
+class SeveralPiles(Bench):
+    """pick --piles: two or three piles, the height of each counted, the cup looked into, a part taken and gone on with."""
+    NEAR, A, B = SeveralCubes.NEAR, (180, 60), (243, 62)
+    standing, sent_to, seen = SeveralCubes.standing, SeveralCubes.sent_to, Stacked.seen
+
+    def setUp(self):
+        super().setUp()
+        self.with_cup()
+        self.heap, self.link, self.before = {}, None, 0
+
+    def arm_at(self, places, high=2, land=True, **kw):
+        """A fake arm and what stands there; every release takes the top of the pile grasped last."""
+        self.heap, link, state = dict.fromkeys(places, high), self.standing(**kw), {'n': 0}
+        inside = self.before
+
+        def picture():
+            while state['n'] < dropped(link):
+                state['n'] += 1
+                grip = np.array([q[5] for q in link.published])
+                q = link.published[int(np.where(np.diff((grip < CUBE).astype(int)) == 1)[0][state['n'] - 1])]
+                near = min(self.heap, key=lambda p: math.dist(p, tip(q[:5])[:2]))
+                self.heap[near] -= 1
+            shown = [(self.seen(p) if h == 2 else pixel(*p)) for p, h in self.heap.items() if h]
+            return with_cubes(*shown, *(IN_CUP[:inside + state['n']] if land else []))
+        self.link = link
+        return give_camera(link, picture)
+
+    def result(self):
+        with open(os.path.join(self.taught, f'{SET}.pick_result.json'), encoding='utf-8') as f:
+            return json.load(f)
+
+    def test_all_of_two_piles(self):
+        link = self.arm_at([self.A, self.B], start=tr.FOLDED)
+        code, out, text = self.cube('pick', '--piles', '2', '--dry-run', link=link)
+        self.assertEqual((code, link.published), (0, []), text)
+        self.assertEqual((text.count('통과: grasp'), text.count('통과: 곧게 올리기')), (4, 2), text)
+        self.assertFalse(os.path.exists(os.path.join(self.taught, f'{SET}.pick_result.json')))
+        code, out, text = self.cube('pick', '--piles', '2', link=link)
+        self.assertEqual((code, out['placed'], set(self.heap.values())), (0, 4, {0}), text)
+        self.assertEqual(sorted(p['high'] for p in out['picks']), [1, 1, 2, 2])
+        r = self.result()
+        self.assertEqual((r['state'], r['ok'], r['exit'], r['asked'], r['placed'], r['unsure'], r['left'], r['piles'], r['moved'], r['warnings']),
+                         ('done', True, 0, 4, 4, 0, 0, [], True, []))
+        self.assertEqual([x['piles'] and x['cube_no'] for x in cm.records(out)], [1, 2, 3, 4])
+        code, _, text = self.cube('pick', '--piles', 'rest', link=link)
+        self.assertEqual(code, 1)
+        self.assertIn('남긴 더미가 없습니다', text)
+
+    def test_a_part_and_then_the_rest(self):
+        link = self.arm_at([self.A, self.B])
+        code, _, text = self.cube('pick', '--piles', '2', '--take', '1', link=link)
+        self.assertEqual(code, 0, text)
+        r = self.result()
+        self.assertEqual((r['placed'], r['left'], sorted(p['high'] for p in r['piles']), r['resumable']), (1, 3, [1, 2], True))
+        # Refused before anything moves: what is left is still known.
+        code, _, text = self.cube('pick', '--piles', 'rest', '--take', '4', link=link)
+        self.assertEqual((code, self.result()['moved'], self.result()['piles'], self.result()['resumable']), (1, False, r['piles'], True), text)
+        stands, self.before = {p: h for p, h in self.heap.items() if h}, 1
+        link = self.arm_at(stands)
+        self.heap.update(stands)
+        code, out, text = self.cube('pick', '--piles', 'rest', '--take', '2', link=link)
+        self.assertEqual((code, out['placed'], sum(self.heap.values())), (0, 2, 1), text)
+        self.assertEqual([p['high'] for p in self.result()['piles']], [1])
+
+    def test_a_pile_that_is_not_where_it_was_is_refused(self):
+        link = self.arm_at([self.A, self.B])
+        self.assertEqual(self.cube('pick', '--piles', '2', '--take', '2', link=link)[0], 0)
+        stands, self.before = {(x, y + 9 * (x > 200)): h for (x, y), h in self.heap.items()}, 2
+        self.assertEqual(sorted(stands.values()), [1, 1])
+        link = self.arm_at(stands, 1)
+        code, _, text = self.cube('pick', '--piles', 'rest', link=link)
+        self.assertEqual((code, link.published), (1, []), text)
+        self.assertIn('벗어나 보입니다', text)
+
+    def test_nothing_new_in_the_cup_stops_and_the_rest_is_not_trusted(self):
+        link = self.arm_at([self.A, self.B], land=False)
+        code, out, text = self.cube('pick', '--piles', '2', link=link)
+        self.assertEqual((code, out['placed'], len(out['picks'])), (1, 0, 1), text)
+        self.assertIn('컵 안이 놓기 전과 똑같습니다', text)
+        r = self.result()
+        self.assertEqual((r['state'], r['placed'], r['unsure'], r['resumable'], r['error']['code']), ('stopped', 0, 1, False, 'cube'))
+        self.assertIn('믿을 수 없습니다', self.cube('pick', '--piles', 'rest', link=link)[2])
+
+    def test_an_empty_gripper_is_not_unsure(self):
+        link = self.arm_at([self.A], cube=False)
+        code, _, text = self.cube('pick', '--piles', '1', link=link)
+        self.assertEqual((code, self.result()['unsure'], self.result()['resumable']), (1, 0, False), text)
+
+    def test_the_wrong_number_and_too_close_are_refused(self):
+        for places, piles, word in (([self.A], '2', '2개 있어야'), ([self.A, self.B], '1', '1개 있어야'), ([(200, 45), (200, 90)], '2', '안전하게 집을 순서')):
+            link = self.arm_at(places)
+            code, _, text = self.cube('pick', '--piles', piles, link=link)
+            self.assertEqual((code, link.published), (1, []), text)
+            self.assertIn(word, text)
+            self.assertEqual((self.result()['moved'], self.result()['placed']), (False, 0))
+        for bad in (['--piles', '4'], ['--piles', '2', '--count', '2'], ['--take', '2'], ['--piles', 'rest', '--high', '1'], ['--piles', '1', '--take', '0']):
+            with self.assertRaises(SystemExit):
+                cm.parse_args(['pick', *bad])
+
+    def test_the_order_with_the_most_room(self):
+        """Against every order gone through by hand, with made up distances."""
+        them = cm.Piles.__new__(cm.Piles)
+        them.cup_xy, them.xy = np.zeros(2), lambda uv: np.array(uv, float)
+        rng = np.random.default_rng(1)
+        piles = [{'u': 100.0 * i, 'v': 0.0, 'angle': 0.0, 'high': h} for i, h in enumerate((2, 1, 2), 1)]
+        mm = {k: float(rng.uniform(0, 50)) for k in np.ndindex(4, 3, 4, 3)}
+        them.room = lambda a, b: (mm[int(a['u'] / 100), a['high'], int(b['u'] / 100), b['high']], '')
+
+        def worst(order):
+            high, out = [2, 1, 2], math.inf
+            for i in order:
+                now = [{**p, 'high': h} for p, h in zip(piles, high)]
+                out = min([out, *(them.room(now[i], o)[0] for j, o in enumerate(now) if j != i and high[j])])
+                high[i] -= 1
+            return out
+        best = max(map(worst, set(itertools.permutations([0, 0, 1, 2, 2]))))
+        got, order = them.best(piles)
+        self.assertEqual((got, worst(order)), (best, best))
+
+    def test_the_result_is_the_last_line(self):
+        cm_run, said = cm.run, []
+        try:
+            cm.run = lambda argv, term: (1, {'cmd': 'pick', 'set': SET, 'result': {'placed': 1}})
+            real, cm.tr.Terminal = cm.tr.Terminal, lambda f: type('T', (), {'say': lambda _, t: said.append(t)})()
+            keep = os.dup(1)
+            try:
+                self.assertEqual(cm.main(['pick', '--piles', '1', '--json', '--dir', self.taught]), 1)
+            finally:
+                os.dup2(keep, 1)
+                os.close(keep)
+                cm.tr.Terminal = real
+        finally:
+            cm.run = cm_run
+        self.assertEqual(json.loads(said[-1]), {'placed': 1})
 
 
 if __name__ == '__main__':

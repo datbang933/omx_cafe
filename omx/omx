@@ -42,6 +42,7 @@ usage() {
                    stack [--dry-run] 매트 위 큐브 두 개 중 하나를 다른 하나 위에 쌓기 (같은 조건. 팔이 움직인다)
   replay [옵션]    가르친 자세를 팔로워 혼자 재생 (./omx start <세트> --no-leader --no-ui 로 켠 뒤. 팔이 움직인다)
                    --dry-run (검사만)  --speed <rad/s>  --from <이름> --to <이름>
+  cafeos <명령>    CafeOS와 잇는 노드(cafeos/README.md): setup, start, status, ice, reset, ready, env, test. 기본은 가짜 팔
   cameras          팔 없이 Zenoh와 카메라만 켠다 (카메라 위치 맞추기). 끌 때는 ./omx stop
   panel            브라우저 조작판을 연다: 켜기·끄기·자세, 실시간 카메라와 관절, 녹화·변환·학습·추론 (ui/README.md)
 
@@ -774,7 +775,7 @@ cmd_taught() {   # teach|replay, arguments
 # Cube in the top camera -> arm poses (scripts/cube_map.py, docs/plan R4b). Files next to the taught poses.
 cmd_cube() {   # teach|fit|pick|stack, arguments
     local cmd="${1:-}" arg dry=0 offline=0 env tty="" extra="" log="$RUN/cube_map.log" before
-    case "$cmd" in teach|fit|pick|stack) shift ;; *) die "사용법: ./omx cube <teach [번호] [--delete 번호|all] | fit | pick [--count N | --stacked 2] [--dry-run] [--speed rad/s] | stack [--dry-run] [--speed rad/s]>" ;; esac
+    case "$cmd" in teach|fit|pick|stack) shift ;; *) die "사용법: ./omx cube <teach [번호] [--delete 번호|all] | fit | pick [--count N | --stacked 2 | --piles 더미수|rest [--high 1|2] [--take N]] [--json] [--dry-run] [--speed rad/s] | stack [--dry-run] [--speed rad/s]>" ;; esac
     [ "$cmd" = fit ] && offline=1
     for arg in "$@"; do
         [ "$arg" = --dry-run ] && dry=1
@@ -954,6 +955,7 @@ main() {
         skill)  shift; cmd_skill "$@" ;;
         teach|replay) cmd_taught "$@" ;;
         cube)   shift; cmd_cube "$@" ;;
+        cafeos) shift; exec "$REPO/cafeos/run.sh" "$@" ;;
         cameras) shift; cmd_cameras "$@" ;;
         panel)  shift; cmd_panel "$@" ;;
         ""|help|-h|--help) usage ;;

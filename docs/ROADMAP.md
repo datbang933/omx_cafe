@@ -13,3 +13,4 @@
 | 2026-12-19 | 작업 기록 큐: 300줄 넘으면 docs/worklog/로 ([plan](plan/2026-12-19-handoff-hook-git.md) 3절) | 완료 |
 | 2026-12-19 | 노션 작업일지 동기화 ([plan](plan/2026-12-19-handoff-hook-git.md) 4절) | 완료 (실제 프롬프트 3회 3회 반영) |
 | 2026-12-21 | RUA 방식 pick and place: 고수준(Claude Code, 판단·계획) + 저수준(팔 관절·그리퍼) ([plan](plan/2026-12-21-rua-pick-place.md)) | R1·R2·A0·R3·R2b·R2c·R2d·**R4b 실제 집기 큐브 7/7 성공(쌓인 두 개 포함)(2026-12-26, 카메라로 큐브를 찾아 컵에 넣음; 목표 10회 중 8회)**. R3b(자로 높이 맞추기)는 그만두고 R4a·R4b(리더 시범)로 대신. R2e·R3e 코드 완료(시험 413개; R3e는 작업 면 z 0·손가락 70 mm; `dual_arm.yaml`에 `resume` 넣음; R2e는 격자 일부 자세 거부 남음), 다음 R3b 높이 실측+첫 실제 park [구동] → R4, API 키는 mrod 조직 승인 대기 |
+| 2026-12-26 | CafeOS 연결 노드 I1: 얼음 넣기 명령을 받고 결과를 돌려줌 ([plan](plan/2026-12-21-rua-pick-place.md), [interfaces](interfaces.md)) | 코드 완료(가짜 팔, 시험 63개). 실제 팔 미시험, 레시피 60 g·시간 제한·도메인은 팀과 정할 것 |
