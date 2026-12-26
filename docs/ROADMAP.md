@@ -12,4 +12,4 @@
 | 2026-12-21 | bring-up 확인 4단계: 첫 구동·추종·모터 상태 기록 [구동] | 완료 (3회, 관절 6개 같은 방향, joints 대조는 R3로) |
 | 2026-12-19 | 작업 기록 큐: 300줄 넘으면 docs/worklog/로 ([plan](plan/2026-12-19-handoff-hook-git.md) 3절) | 완료 |
 | 2026-12-19 | 노션 작업일지 동기화 ([plan](plan/2026-12-19-handoff-hook-git.md) 4절) | 완료 (실제 프롬프트 3회 3회 반영) |
-| 2026-12-21 | RUA 방식 pick and place: 고수준(Claude Code, 판단·계획) + 저수준(팔 관절·그리퍼) ([plan](plan/2026-12-21-rua-pick-place.md)) | R1·R2·A0·R3·R2b 완료(실제 팔 10/10 도착, park·처짐 보정·작업대 −13 mm, 시험 354개), 다음 높이 실측+첫 실제 park [구동] → R2c(코드) → R4, API 키는 mrod 조직 승인 대기 |
+| 2026-12-21 | RUA 방식 pick and place: 고수준(Claude Code, 판단·계획) + 저수준(팔 관절·그리퍼) ([plan](plan/2026-12-21-rua-pick-place.md)) | R1·R2·A0·R3·R2b·R2c·R2d·**R4b 실제 집기 3/3 성공(2026-12-26, 카메라로 큐브를 찾아 컵에 넣음; 목표 10회 중 8회)**. R3b(자로 높이 맞추기)는 그만두고 R4a·R4b(리더 시범)로 대신. R2e·R3e 코드 완료(시험 413개; R3e는 작업 면 z 0·손가락 70 mm; `dual_arm.yaml`에 `resume` 넣음; R2e는 격자 일부 자세 거부 남음), 다음 R3b 높이 실측+첫 실제 park [구동] → R4, API 키는 mrod 조직 승인 대기 |

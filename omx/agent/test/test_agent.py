@@ -2,8 +2,10 @@
 
 No API, no ROS, no arm: FakeBackend answers from a script and FakeSkill records the commands.
 """
+import copy
 import json
 import os
+import re
 import signal
 import sys
 import textwrap
@@ -19,6 +21,7 @@ sys.path.insert(0, AGENT)
 import agent_config  # noqa: E402
 import rua_agent  # noqa: E402
 from llm import Claude, FakeBackend, prepare_image  # noqa: E402
+import skill_tools  # noqa: E402
 from skill_tools import FakeSkill, Interrupted, SkillRunner, ToolInputError, skill_args  # noqa: E402
 
 
@@ -531,6 +534,58 @@ def test_prompts_have_the_numbers():
         assert '23 mm' in text and '90 mm' in text and '135 mm' in text and '130~170 mm' in text
         assert '{box_x}' not in text and '100~280' in text
     assert '수평 이동' in agent_config.load_prompt(cfg, 'actor')
+
+
+def test_prompts_fill_every_placeholder_and_use_base_z():
+    """R2c: no {placeholder} left; heights are base-frame z computed from the table height of skill.yaml."""
+    cfg = agent_config.load_config(agent_config.EXAMPLE, 'R8c')
+    for role in agent_config.ROLES:
+        text = agent_config.load_prompt(cfg, role)
+        left = agent_config.PLACEHOLDER.findall(text)
+        assert not left, (role, left)
+    v = agent_config.skill_values(objects=cfg['objects'], heights=cfg['heights'])
+    text = agent_config.load_prompt(cfg, 'single')
+    for key in ('grasp_z', 'approach_z', 'lift_z', 'release_z', 'travel_z', 'cup_rim_z', 'table_z', 'box_z_base'):
+        assert key in v
+    assert f'z {v["grasp_z"]}' in text and f'z {v["release_z"]}' in text and 'table_z_mm' in text
+    assert '베이스 좌표' in text
+    tools = {t['name']: t['description'] for t in skill_tools.tool_list(['state', 'move_to'], v)}
+    assert 'table_z_mm' in tools['state'] and f'z {v["table_z"]}' in tools['move_to']
+
+
+def test_heights_follow_the_table(tmp_path):
+    cfg = agent_config.load_config(agent_config.EXAMPLE)
+    with open(agent_config.SKILL_EXAMPLE, encoding='utf-8') as f:
+        skill = yaml.safe_load(f)
+    for table_z, grasp, release, travel, box in ((0.0, '12~15', '157~177', '170', '10~200'),
+                                                 (-20.0, '-8~-5', '137~157', '150', '-10~180')):
+        skill['table']['z_mm'] = table_z
+        path = tmp_path / f'skill{table_z}.yaml'
+        path.write_text(yaml.safe_dump(skill))
+        v = agent_config.skill_values(str(path), cfg['objects'], cfg['heights'])
+        assert (v['grasp_z'], v['release_z'], v['travel_z'], v['box_z_base']) == (grasp, release, travel, box)
+        assert v['cup_rim_z'] == '{:g}'.format(table_z + 135)
+        # Every height a prompt asks for is inside the box of grip point goals.
+        nums = lambda text: [float(x) for x in re.findall(r'-?\d+(?:\.\d+)?', text)]
+        lo, hi = nums(v['box_z_base'])
+        for key in ('grasp_z', 'approach_z', 'lift_z', 'release_z', 'travel_z'):
+            assert all(lo <= n <= hi for n in nums(v[key])), (table_z, key, v[key])
+
+
+def test_object_and_height_settings_are_checked():
+    base = agent_config.load_config(agent_config.EXAMPLE)
+    for section, key, value in (('objects', 'cube_mm', None), ('heights', 'grasp_above_table_mm', [15, 12]),
+                                ('heights', 'rim_clearance_mm', -1), ('heights', 'travel_above_rim_mm', True)):
+        cfg = copy.deepcopy(base)
+        if value is None:
+            del cfg[section][key]
+        else:
+            cfg[section][key] = value
+        with pytest.raises(agent_config.ConfigError):
+            agent_config.check_config(cfg)
+    cfg = copy.deepcopy(base); del cfg['heights']
+    with pytest.raises(agent_config.ConfigError):
+        agent_config.check_config(cfg)
 
 
 def test_default_set_from_sets_file(tmp_path):

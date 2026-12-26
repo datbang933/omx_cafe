@@ -123,7 +123,7 @@ class Trial:
         self.step = 0
         self.looks: list[dict[str, Any]] = []        # every look: {'step', 't', 'images': [prepared]}
         self.image_paths: dict[int, str] = {}        # id(image block) -> saved path, for the record
-        self.prompt_values = agent_config.skill_values()
+        self.prompt_values = agent_config.skill_values(objects=cfg.get('objects'), heights=cfg.get('heights'))
         self.prompts: dict[str, str] = {}
         os.makedirs(self.img_dir, exist_ok=True)
         self.rec: dict[str, Any] = {

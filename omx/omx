@@ -34,8 +34,13 @@ usage() {
   monitor          모터 상태 기록을 지켜본다. 경보와 기록 끊김을 크게 알린다 (구동 중 터미널 앞에 띄워 둔다)
   pose <이름>      두 팔로워를 configs/poses.yaml 의 자세(start, end, wait)로 한 팔씩 옮긴다 (--no-leader --guard 로 켠 뒤)
   skill <명령> ...  한 팔 저수준 도구(state, look, move_to, move_by, move_joints, open, close, grip, home, park). 결과는 JSON 한 줄.
-                   리더 없이 켰으면 끄기 전에 ./omx skill park (끄기 순서: park → stop)
+                   park 는 고치는 중이다. 리더 없이 켰으면 팔로워를 손으로 받치고 ./omx stop
                    팔을 움직이는 명령은 ./omx start <세트> --no-leader 로 켠 뒤에만 된다. --dry-run 은 보내지 않고 검사만
+  teach [이름]     리더로 가르친 자세 저장 (리더와 함께 켠 뒤, 읽기만). 이름을 생략하면 순서대로 안내한다
+  cube <teach|fit|pick>  큐브 자리를 카메라로 찾아 집기. teach [번호] 자리마다 사진·자세 저장(리더와 함께, 읽기만),
+                   fit 맞춤 오차, pick [--dry-run] 찾아 집어 컵에 넣기 (--no-leader 로 켠 뒤. 팔이 움직인다)
+  replay [옵션]    가르친 자세를 팔로워 혼자 재생 (./omx start <세트> --no-leader --no-ui 로 켠 뒤. 팔이 움직인다)
+                   --dry-run (검사만)  --speed <rad/s>  --from <이름> --to <이름>
   cameras          팔 없이 Zenoh와 카메라만 켠다 (카메라 위치 맞추기). 끌 때는 ./omx stop
   panel            브라우저 조작판을 연다: 켜기·끄기·자세, 실시간 카메라와 관절, 녹화·변환·학습·추론 (ui/README.md)
 
@@ -392,6 +397,9 @@ cmd_start() {
 
     say "팔"
     rexec rm -f "$LAUNCH_LOG"
+    # The follower comes up holding where it is: a last ./omx skill command of an earlier start
+    # (the gripper value it keeps) no longer applies.
+    rexec sh -c "rm -f $RUN/skill_*.json"
     rexec sh -c "printf 'MOCK=%s\nLEADER=%s\nGUARD=%s\nSETS=%s\n' '$MOCK' '$leader' '$guard' '$selected' > $RUN/start.env"
     detached "$ROBOT" "$RUN/launch.pid" "$LAUNCH_LOG" \
         ros2 launch "$IN/launch/omx_dual_ai.launch.py" $launch_args
@@ -715,6 +723,87 @@ cmd_skill() {
     return "$rc"
 }
 
+# ---------------------------------------------------------------- teach, replay
+
+# teach, replay and cube say on the screen why they refuse. Bad arguments and a crash are only in their log
+# (standard error): show its end then.
+log_size() { rexec sh -c "wc -l < $1" 2>/dev/null || echo 0; }
+show_log_reason() {   # exit code, log, its lines before the command
+    case "$1" in 0|130) return 0 ;; esac
+    local new
+    new="$(rexec tail -n "+$(($3 + 1))" "$2" 2>/dev/null | sed -E 's/\x1b\[[0-9;]*m//g')"
+    case "$1" in 1|2|3|4) grep -q -E '^Traceback|error: |No such file' <<<"$new" || return 0 ;; esac
+    warn "명령이 끝나지 못했습니다(종료 코드 $1). 기록 $2 의 마지막 줄:"
+    tail -n 8 <<<"$new" | sed 's/^/  /' >&2
+}
+
+# Taught poses (scripts/teach_replay.py, docs/plan R4a). They are kept in $MON_IN/taught, which is
+# $MON_HOST/taught on this PC: sync_repo replaces configs/ in the container, that folder stays.
+cmd_taught() {   # teach|replay, arguments
+    local cmd="$1" arg dry=0 env tty="" extra="" words="" log="$RUN/teach_replay.log" before
+    shift
+    for arg in "$@"; do [ "$arg" = --dry-run ] && dry=1; done
+    need_robot
+    env="$(rexec cat "$RUN/start.env" 2>/dev/null)"
+    if ! arms_up; then
+        [ "$cmd" = replay ] && [ "$dry" = 1 ] && extra=--offline
+        [ -n "$extra" ] || die "팔이 꺼져 있습니다. ./omx start <세트> $([ "$cmd" = teach ] && echo --no-ui || echo '--no-leader --no-ui') 로 켠 뒤 실행하세요."
+    elif [ "$cmd" = teach ]; then
+        echo "$env" | grep -qx 'LEADER=0' && die "리더 없이 켜져 있습니다. ./omx stop 뒤 ./omx start <세트> --no-ui 로 리더와 함께 켜세요."
+    elif [ "$dry" = 0 ]; then
+        echo "$env" | grep -qx 'LEADER=1' && die "리더가 연결돼 있습니다. ./omx stop 뒤 ./omx start <세트> --no-leader --no-ui 로 켜세요."
+    fi
+    sync_repo
+    trap 'rexec pkill -INT -f "scripts/teach_replay\.py" 2>/dev/null; exit 130' INT TERM HUP
+    [ "$cmd" = teach ] && tty=-i
+    [ -t 0 ] && [ -t 1 ] && tty=-it
+    [ "$#" = 0 ] || words="$(printf '%q ' "$@")"     # without arguments printf would still print one empty word
+    before="$(log_size "$log")"
+    docker exec $tty "$ROBOT" bash -ic \
+        "mkdir -p $RUN; exec python3 $IN/scripts/teach_replay.py $cmd $words $extra --dir $MON_IN/taught --state-dir $RUN 2>>$log" \
+        2> >(grep -v -E 'cannot set terminal process group|no job control' >&2)
+    local rc=$?
+    trap - INT TERM HUP
+    show_log_reason "$rc" "$log" "$before"
+    return "$rc"
+}
+
+# ---------------------------------------------------------------- cube
+
+# Cube in the top camera -> arm poses (scripts/cube_map.py, docs/plan R4b). Files next to the taught poses.
+cmd_cube() {   # teach|fit|pick, arguments
+    local cmd="${1:-}" arg dry=0 offline=0 env tty="" extra="" log="$RUN/cube_map.log" before
+    case "$cmd" in teach|fit|pick) shift ;; *) die "사용법: ./omx cube <teach [번호] [--delete 번호|all] | fit | pick [--dry-run] [--speed rad/s]>" ;; esac
+    [ "$cmd" = fit ] && offline=1
+    for arg in "$@"; do
+        [ "$arg" = --dry-run ] && dry=1
+        case "$arg" in --delete|--delete=*|-h|--help) offline=1 ;; esac
+    done
+    need_robot
+    if [ "$offline" = 0 ]; then
+        env="$(rexec cat "$RUN/start.env" 2>/dev/null)"
+        arms_up || die "팔이 꺼져 있습니다. ./omx start <세트> $([ "$cmd" = teach ] && echo --no-ui || echo '--no-leader --no-ui') 로 켠 뒤 실행하세요."
+        if [ "$cmd" = teach ]; then
+            echo "$env" | grep -qx 'LEADER=0' && die "리더 없이 켜져 있습니다. ./omx stop 뒤 ./omx start <세트> --no-ui 로 리더와 함께 켜세요."
+        elif [ "$dry" = 0 ]; then
+            echo "$env" | grep -qx 'LEADER=1' && die "리더가 연결돼 있습니다. ./omx stop 뒤 ./omx start <세트> --no-leader --no-ui 로 켜세요."
+        fi
+    fi
+    sync_repo
+    trap 'rexec pkill -INT -f "scripts/cube_map\.py" 2>/dev/null; exit 130' INT TERM HUP
+    [ "$cmd" = teach ] && tty=-i
+    [ -t 0 ] && [ -t 1 ] && tty=-it
+    [ "$#" = 0 ] || extra="$(printf '%q ' "$@")"     # without arguments printf would still print one empty word
+    before="$(log_size "$log")"
+    docker exec $tty "$ROBOT" bash -ic \
+        "mkdir -p $RUN; exec python3 $IN/scripts/cube_map.py $cmd $extra --dir $MON_IN/taught --state-dir $RUN 2>>$log" \
+        2> >(grep -v -E 'cannot set terminal process group|no job control' >&2)
+    local rc=$?
+    trap - INT TERM HUP
+    show_log_reason "$rc" "$log" "$before"
+    return "$rc"
+}
+
 # ---------------------------------------------------------------- stop
 
 stop_pid() {   # container, pid file
@@ -723,7 +812,7 @@ stop_pid() {   # container, pid file
 }
 
 # Robot processes still running in the robot container: "<count> <name>" per name.
-ROBOT_PROCS='ros2_control_node|connect_guard\.py|omx_collision_guard\.[a-z_]+|dxl_monitor\.py|dual_relay\.py|policy_record_relay\.py|scripts/pose\.py|scripts/arm_skill\.py|usb_cam_node_exe'
+ROBOT_PROCS='ros2_control_node|connect_guard\.py|omx_collision_guard\.[a-z_]+|dxl_monitor\.py|dual_relay\.py|policy_record_relay\.py|scripts/pose\.py|scripts/arm_skill\.py|scripts/teach_replay\.py|scripts/cube_map\.py|usb_cam_node_exe'
 robot_left() {
     docker exec "$ROBOT" ps -eo args --no-headers 2>/dev/null \
         | grep -o -E "$ROBOT_PROCS" | sort | uniq -c | sed -E 's/^ *//'
@@ -765,7 +854,7 @@ cmd_stop() {
                         say "팔로워 $set: park 자세입니다(${park#park }). 끄면 쉬는 자세로 조금 내려앉습니다." ;;
                     *)
                         warn "경고: 팔로워 $set 가 park 자세가 아닙니다(${park#* })."
-                        warn "  끄면 팔이 처지며 그리퍼가 작업대에 닿을 수 있습니다. 먼저 ./omx skill park --set $set 를 실행하세요(끄기 순서: park → stop)."
+                        warn "  끄면 팔이 처지며 그리퍼가 작업대에 닿을 수 있습니다. 팔로워를 손으로 받친 채 끄세요. ./omx skill park --set $set 는 고치는 중이라 쓰지 않습니다."
                         warn "  비상 정지라면 그대로 끄되 팔로워를 손으로 받치세요." ;;
                 esac
             done
@@ -791,7 +880,8 @@ cmd_stop() {
         stop_pid "$CYCLO" "$RUN/cyclo.pid"
     fi
     if running "$ROBOT"; then
-        rexec pkill -INT -f 'scripts/(pose|arm_skill)\.py' 2>/dev/null
+        rexec pkill -INT -f 'scripts/(pose|arm_skill|teach_replay)\.py' 2>/dev/null
+        rexec pkill -INT -f 'scripts/cube_map\.py' 2>/dev/null
         # The panel's read-only ROS view (scripts/ui_bridge.py); the panel starts it again with Zenoh.
         rexec sh -c "pkill -INT -f '$RUN/ui_bridge[.]py'; rm -f $RUN/ui_bridge.pid $RUN/ui_bridge.key" 2>/dev/null
         stop_pid "$ROBOT" "$RUN/monitor.pid"
@@ -861,6 +951,8 @@ main() {
         monitor) shift; cmd_monitor "$@" ;;
         pose)   shift; cmd_pose "$@" ;;
         skill)  shift; cmd_skill "$@" ;;
+        teach|replay) cmd_taught "$@" ;;
+        cube)   shift; cmd_cube "$@" ;;
         cameras) shift; cmd_cameras "$@" ;;
         panel)  shift; cmd_panel "$@" ;;
         ""|help|-h|--help) usage ;;

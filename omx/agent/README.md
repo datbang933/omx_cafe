@@ -12,6 +12,27 @@ Claude(Anthropic API, 도구 호출)가 한 팔의 저수준 도구 `./omx skill
 
 프로필(`configs/agent.example.yaml`의 `profiles`): `R8a` single, `R8b` single + evaluator, `R8c` planner + actor + evaluator, `R8c-fast` 동작만 Sonnet, `R9` 지침을 고친 뒤 다시. 지침은 `prompts/*.md`(공통 `common.md` + 역할별).
 
+### 지침의 숫자 (R2c)
+
+지침에는 높이·크기 숫자를 박지 않고 `{자리}`로 둔다. 실행부가 채운다(`agent_config.skill_values`).
+- 작업대 면 z, 상자: `configs/skill.yaml`(없으면 예시)의 `table.z_mm`, `box`. 이 PC는 `table.z_mm: 0`(카펫 면 = 베이스 z 0).
+- 물체 크기와 높이 규칙: `configs/agent.example.yaml`의 `objects`(큐브 23 mm, 컵 입구 90 mm·높이 135 mm, 컵 거리 130~170 mm), `heights`(작업대 면에서 잰 출발값).
+- **지침의 z는 모두 베이스 좌표(move_to의 z)로 바꿔 넣는다.** 작업대 면 위 h → z = `table.z_mm` + h. 이 PC 값:
+
+| 자리 | 계산 | 이 PC (z, mm) |
+|---|---|---|
+| `{grasp_z}` 집기 | 면 + `grasp_above_table_mm` 12~15 | 12~15 |
+| `{approach_z}` 큐브 위에서 열기 | 면 + 60~80 | 60~80 |
+| `{lift_z}` 쥔 뒤 들기 | 면 + 80 | 80 |
+| `{cup_rim_z}` 컵 입구 | 면 + 컵 높이 135 | 135 |
+| `{release_z}` 놓기 | 입구 + `rim_clearance_mm` 10 + 집기 높이 12, 폭 20 (쥔 큐브의 아래면은 손끝보다 집기 높이만큼 아래) | 157~177 |
+| `{travel_z}` 컵 근처 수평 이동 | 입구 + 35 | 170 |
+| `{box_z_base}` 손끝 목표 범위 | 면 + 10~200 | 10~200 |
+
+- Claude는 `state` 결과에서도 같은 값을 본다: `table_z_mm`, `box_z_mm`, `finger_low_mm`, `finger_above_table_mm`, `gripper_command`.
+- 쥔 뒤의 move_to·move_by는 그리퍼를 마지막 명령(close) 그대로 둔다(`omx/README.md` 「출발 자세와 그리퍼 유지」).
+- 시험 `test_prompts_fill_every_placeholder_and_use_base_z`가 모든 역할 지침에 채워지지 않은 `{자리}`가 없는지, `test_heights_follow_the_table`이 작업대 높이 0과 -20에서 계산과 상자 범위를 본다.
+
 ## 설치 (한 번)
 
 anthropic SDK는 시스템 python에 넣지 않고 이 폴더의 venv에만 넣는다(`.venv/`는 git에 안 들어감).

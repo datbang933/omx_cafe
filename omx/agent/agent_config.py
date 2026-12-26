@@ -106,6 +106,17 @@ def check_config(cfg: dict) -> None:
     for key in IMAGE_KEYS:
         if key not in cfg['images']:
             raise ConfigError(f'images.{key} 가 없습니다')
+    for section, keys in (('objects', OBJECT_KEYS), ('heights', HEIGHT_KEYS)):
+        if not isinstance(cfg.get(section), dict):
+            raise ConfigError(f'설정에 {section} 가 없습니다')
+        for key in keys:
+            value = cfg[section].get(key)
+            pair = key in ('cup_distance_mm', 'approach_above_table_mm', 'grasp_above_table_mm')
+            ok = (isinstance(value, list) and len(value) == 2 and value[0] <= value[1]) if pair \
+                else isinstance(value, (int, float))
+            if not ok or any(isinstance(v, bool) or not isinstance(v, (int, float)) or v < 0
+                             for v in (value if isinstance(value, list) else [value])):
+                raise ConfigError(f'{section}.{key} 는 {"[작은 값, 큰 값]" if pair else "0 이상 숫자"}입니다: {value!r}')
     if not isinstance(cfg['tools'], list) or not cfg['tools']:
         raise ConfigError('tools 는 도구 이름 목록입니다')
 
@@ -166,21 +177,61 @@ def default_set(cfg: dict, sets_file: str = SETS_FILE) -> str:
     return str(next(iter(sets)))
 
 
-def skill_values(path: str | None = None) -> dict[str, Any]:
-    """Numbers of the low level tool's safety settings that the prompts quote."""
+OBJECT_KEYS = ('cube_mm', 'cup_mouth_mm', 'cup_height_mm', 'cup_distance_mm')
+HEIGHT_KEYS = ('approach_above_table_mm', 'grasp_above_table_mm', 'lift_above_table_mm', 'rim_clearance_mm',
+               'release_span_mm', 'travel_above_rim_mm')
+
+
+def _span(lo: float, hi: float | None = None) -> str:
+    return '{:g}'.format(round(lo, 1)) if hi is None else '{:g}~{:g}'.format(round(lo, 1), round(hi, 1))
+
+
+def height_values(table_z: float, objects: dict, heights: dict) -> dict[str, str]:
+    """Grip point heights for the prompts, in the base frame (the z of move_to), from the table surface z.
+
+    The cube is gripped at grasp_above_table_mm over the table, so while held its bottom is that much
+    below the grip point. Released with its bottom rim_clearance_mm over the cup rim, the grip point is
+    at rim + clearance + grasp height."""
+    o, h = objects, heights
+    rim = table_z + o['cup_height_mm']
+    g_lo, g_hi = h['grasp_above_table_mm']
+    a_lo, a_hi = h['approach_above_table_mm']
+    rel = rim + h['rim_clearance_mm'] + g_lo
+    return {
+        'cube_mm': _span(o['cube_mm']), 'cup_mouth_mm': _span(o['cup_mouth_mm']),
+        'cup_height_mm': _span(o['cup_height_mm']), 'cup_distance': _span(*o['cup_distance_mm']),
+        'approach_z': _span(table_z + a_lo, table_z + a_hi), 'grasp_z': _span(table_z + g_lo, table_z + g_hi),
+        'lift_z': _span(table_z + h['lift_above_table_mm']), 'cup_rim_z': _span(rim),
+        'release_z': _span(rel, rel + h['release_span_mm']), 'travel_z': _span(rim + h['travel_above_rim_mm']),
+        'grasp_above_table': _span(g_lo, g_hi), 'rim_clearance_mm': _span(h['rim_clearance_mm']),
+        'travel_above_rim_mm': _span(h['travel_above_rim_mm']),
+    }
+
+
+def skill_values(path: str | None = None, objects: dict | None = None, heights: dict | None = None) -> dict[str, Any]:
+    """Numbers of the low level tool's safety settings that the prompts quote, and (with objects and
+    heights from the agent settings) the grip point heights in the base frame."""
     path = path or (SKILL_CONFIG if os.path.exists(SKILL_CONFIG) else SKILL_EXAMPLE)
     try:
         with open(path, encoding='utf-8') as f:
             s = yaml.safe_load(f) or {}
         box, move = s['box'], s['move']
-        return {
+        table_z = float(s['table']['z_mm'])
+        out = {
             'box_x': '{:g}~{:g}'.format(*box['x_mm']), 'box_y': '{:g}~{:g}'.format(*box['y_mm']),
             'box_z': '{:g}~{:g}'.format(*box['z_mm']), 'box_r': '{:g}~{:g}'.format(*box['r_mm']),
+            'box_z_base': _span(table_z + box['z_mm'][0], table_z + box['z_mm'][1]),
             'max_move_mm': '{:g}'.format(move['max_move_mm']),
-            'table_z': '{:g}'.format(s['table']['z_mm']),
+            'table_z': '{:g}'.format(table_z),
         }
-    except (OSError, KeyError, TypeError, IndexError, yaml.YAMLError):
+    except (OSError, KeyError, TypeError, IndexError, ValueError, yaml.YAMLError):
         return {}
+    if objects and heights:
+        try:
+            out.update(height_values(table_z, objects, heights))
+        except (KeyError, TypeError, ValueError):
+            pass
+    return out
 
 
 def load_prompt(cfg: dict, role: str, extra: dict | None = None) -> str:
@@ -191,6 +242,6 @@ def load_prompt(cfg: dict, role: str, extra: dict | None = None) -> str:
             parts.append(f.read().strip())
     with open(resolve(cfg['roles'][role]['prompt']), encoding='utf-8') as f:
         parts.append(f.read().strip())
-    values = skill_values()
+    values = skill_values(objects=cfg.get('objects'), heights=cfg.get('heights'))
     values.update(extra or {})
     return PLACEHOLDER.sub(lambda m: str(values.get(m.group(1), m.group(0))), '\n\n'.join(parts))

@@ -18,6 +18,21 @@ evaluate_subtasks: true       # split 에서 하위 작업마다 평가
 tools: [state, look, move_to, move_by, move_joints, open, close, grip, home]
 
 common_prompt: agent/prompts/common.md
+
+# 물체와 높이 규칙: 지침(prompts/*.md)의 {자리}를 채운다. 지침에 숫자를 박지 않고 여기서 계산한다.
+# 모든 높이는 작업대 면(configs/skill.yaml table.z_mm, 이 PC 0)에서 잰 값이고, 지침에는 베이스 좌표 z(move_to 의 z)로 바꿔 넣는다.
+objects:
+  cube_mm: 23                   # 스테인레스 큐브 한 변(약 100 g). 카페 얼음 대신
+  cup_mouth_mm: 90              # 플라스틱 컵 입구 지름
+  cup_height_mm: 135
+  cup_distance_mm: [130, 170]   # 컵 중심의 베이스(1번 축)에서 수평 거리
+heights:                        # 출발값(R6·R7에서 실제 팔로 고친다)
+  approach_above_table_mm: [60, 80]   # 큐브 바로 위에서 그리퍼를 여는 손끝 높이
+  grasp_above_table_mm: [12, 15]      # 쥐는 손끝 높이: 큐브 가운데쯤. 닫힌 손가락 끝은 손끝보다 약 7.5 mm 아래(면 위 4.7~7.7 mm)
+  lift_above_table_mm: 80             # 쥔 뒤 수직으로 드는 높이
+  rim_clearance_mm: 10                # 놓을 때 큐브 아래면이 컵 입구보다 이만큼 위
+  release_span_mm: 20                 # 놓는 높이 범위의 폭
+  travel_above_rim_mm: 35             # 컵 근처(컵 중심에서 수평 100 mm 안)에서 수평 이동할 때 손끝이 입구보다 이만큼 위
 # 모델 ID 확인: https://platform.claude.com/docs/en/about-claude/models/overview (2026-12-21)
 #   claude-opus-5-5, claude-sonnet-5-5, claude-haiku-5-5, claude-fable-5-2
 # effort: low | medium | high | xhigh | max (Opus 5.5 기본 medium). 생각(thinking)은 이 모델들에서 늘 켜져 있다.

@@ -33,7 +33,9 @@ _NUM = {'type': 'number'}
 TOOL_DEFS: dict[str, dict[str, Any]] = {
     'state': {
         'description': '팔의 지금 상태: 관절 값(rad), 손끝(집는 점) 위치 mm(베이스 좌표), 그리퍼 값과 열린 비율, '
-                       '관문 상태. 팔은 움직이지 않는다.',
+                       '마지막 그리퍼 명령(gripper_command), 작업대 면 z(table_z_mm), 손끝 목표 z 범위(box_z_mm), '
+                       '손가락 최저점 z(finger_low_mm)와 작업대 면 위 높이(finger_above_table_mm), 관문 상태. '
+                       '팔은 움직이지 않는다.',
         'input_schema': {'type': 'object', 'properties': {}, 'additionalProperties': False},
     },
     'look': {
@@ -44,7 +46,8 @@ TOOL_DEFS: dict[str, dict[str, Any]] = {
     'move_to': {
         'description': '손끝(두 손가락 사이 집는 점)을 베이스 좌표 (x, y, z) mm로 옮긴다. 기본은 위에서 수직(pitch 90). '
                        '관절 공간으로 움직이므로 먼 이동은 손끝이 직선에서 10~24 mm 벗어난다: 높이 올라간 뒤 수평 이동, '
-                       '목표 위에서 수직 하강. 작업 공간 상자 밖이면 거부(종료 1).',
+                       '목표 위에서 수직 하강. z 는 베이스 좌표다(작업대 면은 z {table_z}). 그리퍼는 마지막 명령 그대로 둔다. '
+                       '작업 공간 상자 밖이면 거부(종료 1).',
         'input_schema': {
             'type': 'object',
             'properties': {

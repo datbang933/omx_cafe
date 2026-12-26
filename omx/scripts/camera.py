@@ -36,6 +36,10 @@ BASE_PARAMS = '/opt/ros/jazzy/share/usb_cam/config/params_1.yaml'
 UNSUPPORTED = 'unsupported'
 UNDECIDED = (None, '', 0, '미정')
 IMAGE_WAIT = 10.0
+# A camera node just started sets the format a moment later; until then the camera reports its own
+# default (1920x1080). Settings that differ are applied and read again for this long.
+SETTLE_WAIT = 5.0
+SETTLE_STEP = 0.5
 
 
 class Camera:
@@ -167,8 +171,8 @@ def v4l2(device, *args):
     return result.returncode, result.stdout + result.stderr
 
 
-def cmd_check(camera):
-    """Apply the controls, read every setting back and wait for an image. Exit 1 on any problem."""
+def apply_and_read(camera):
+    """(controls that could not be applied, settings that read back differently), as text lines."""
     failed = []
     for name, value in camera.controls.items():
         code, out = v4l2(camera.device, f'--set-ctrl={name}={value}')
@@ -180,7 +184,27 @@ def cmd_check(camera):
     if camera.controls:
         _, out = v4l2(camera.device, '--get-ctrl=' + ','.join(camera.controls))
         controls = parse_controls(out)
-    problems = compare(camera, parse_format(fmt), parse_fps(parm), controls)
+    return failed, compare(camera, parse_format(fmt), parse_fps(parm), controls)
+
+
+def settle(camera, wait=SETTLE_WAIT, step=SETTLE_STEP):
+    """apply_and_read until nothing differs or wait seconds have passed. Returns the last result."""
+    end = time.monotonic() + wait
+    while True:
+        failed, problems = apply_and_read(camera)
+        if not (failed or problems) or time.monotonic() >= end:
+            return failed, problems
+        time.sleep(step)
+
+
+def cmd_check(camera):
+    """Apply the controls, read every setting back and wait for an image. Exit 1 on any problem.
+
+    Read again after the image: before it, the camera may still show the format of an earlier run."""
+    failed, problems = settle(camera)
+    image = wait_image(camera.name)
+    if image and not (failed or problems):
+        failed, problems = settle(camera)
     if camera.unsupported:
         print(f'  카메라 {camera.name}: 지원하지 않는 항목(적용하지 않음): {", ".join(camera.unsupported)}')
     if camera.undecided():
@@ -189,7 +213,7 @@ def cmd_check(camera):
         print(f'  카메라 {camera.name}: 적용하지 못한 항목: {"; ".join(failed)}', file=sys.stderr)
     if problems:
         print(f'  카메라 {camera.name}: 다시 읽은 값이 설정과 다릅니다: {"; ".join(problems)}', file=sys.stderr)
-    if not wait_image(camera.name):
+    if not image:
         print(f'  카메라 {camera.name}: {IMAGE_WAIT:.0f}초 안에 영상이 오지 않았습니다.', file=sys.stderr)
         return 1
     return 1 if failed or problems else 0

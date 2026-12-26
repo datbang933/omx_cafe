@@ -3,6 +3,7 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -98,6 +99,45 @@ class SettingsTest(unittest.TestCase):
         self.assertNotIn('--params-file', args)
         side = load(FULL)['side'].ros_args(base_params=None)
         self.assertFalse(any(a.startswith('image_width') or a.startswith('pixel_format') for a in side))
+
+
+
+class LateSettings(unittest.TestCase):
+    """B1: right after start the camera still reports its own default until the node has set it."""
+
+    def check(self, late_reads, image=True, late_after_image=0):
+        clock = [0.0]
+        state = {'reads': 0, 'late': late_reads}
+
+        def v4l2(device, *args):
+            if args[0] == '--get-fmt-video':
+                state['reads'] += 1
+                late = state['reads'] <= state['late']
+                return 0, FMT.replace('640/480', '1920/1080') if late else FMT
+            if args[0] == '--get-parm':
+                return 0, PARM
+            return 0, CTRLS if args[0].startswith('--get-ctrl') else ''
+
+        def wait_image(name):
+            state['late'] = state['reads'] + late_after_image
+            return image
+        with mock.patch.object(camera, 'v4l2', v4l2), mock.patch.object(camera, 'wait_image', wait_image), \
+                mock.patch.object(camera.time, 'monotonic', lambda: clock[0]), \
+                mock.patch.object(camera.time, 'sleep', lambda s: clock.__setitem__(0, clock[0] + s)):
+            return camera.cmd_check(load(FULL)['top']), clock[0]
+
+    def test_waits_for_late_settings(self):
+        self.assertEqual(self.check(0), (0, 0.0))
+        code, waited = self.check(4)
+        self.assertEqual((code, waited), (0, 2.0))
+        self.assertEqual(self.check(0, late_after_image=3)[0], 0)       # changed once the node opened it
+
+    def test_still_fails_when_it_never_matches(self):
+        code, waited = self.check(10 ** 6)
+        self.assertEqual(code, 1)
+        self.assertLessEqual(waited, camera.SETTLE_WAIT + camera.SETTLE_STEP)
+        self.assertEqual(self.check(0, late_after_image=10 ** 6)[0], 1)
+        self.assertEqual(self.check(0, image=False)[0], 1)
 
 
 if __name__ == '__main__':

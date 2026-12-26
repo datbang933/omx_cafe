@@ -29,6 +29,14 @@ HOME = CFG['home'] + [0.5]
 READY_STATE = json.dumps({'active': False, 'stopping': False, 'blocked': None, 'trial': 0, 'pose_hold_off': False})
 
 
+def loose_joint4(cfg):
+    """cfg without the R4a joint4 limit (move.joint4_max_rad 1.85): for tests of planning that goes through
+    home (joint4 1.923) or a high vertical pose, which the PC config refuses until park and home are changed."""
+    cfg = copy.deepcopy(cfg)
+    cfg['move']['joint4_max_rad'] = 3.0
+    return cfg
+
+
 def solve6(x, y, z, pitch=90.0, gripper=0.5):
     return arm_ik.solve(x, y, z, pitch_deg=pitch, limits=LIMITS, surface_z_mm=0.0,
                         surface_margin_mm=3.0).q + [gripper]
@@ -123,7 +131,7 @@ class Box(unittest.TestCase):
         self.assertEqual(cm.exception.code, 'box')
 
     def test_fingers_below_the_grip_point_count(self):
-        """With the box floor at the table, a grip point 5 mm up is refused: the closed fingers reach ~6 mm lower."""
+        """With the box floor at the table, a grip point 5 mm up is refused: the closed fingers reach ~7.5 mm lower."""
         cfg = copy.deepcopy(CFG)
         cfg['box']['z_mm'] = (0.0, 200.0)
         closed = HOME[:5] + [CFG['gripper']['close']]
@@ -131,9 +139,9 @@ class Box(unittest.TestCase):
             sk.plan_move_to(closed, (200.0, 0.0, 5.0), LIMITS, MAX_STEP, cfg)
         self.assertEqual(cm.exception.code, 'surface')
         self.assertIn('손가락', cm.exception.detail)
-        plan = sk.plan_move_to(closed, (200.0, 0.0, 10.0), LIMITS, MAX_STEP, cfg)
+        plan = sk.plan_move_to(closed, (200.0, 0.0, 11.0), LIMITS, MAX_STEP, cfg)
         self.assertGreaterEqual(plan.path['min_finger_mm'], 3.0)
-        self.assertLess(plan.path['min_finger_mm'], 10.0 - 5.0)
+        self.assertLess(plan.path['min_finger_mm'], 11.0 - 7.0)
 
     def test_unreachable_and_bad_input(self):
         cfg = copy.deepcopy(CFG)
@@ -248,7 +256,8 @@ class Path(unittest.TestCase):
 
     def test_leaving_the_rest_pose(self):
         """The rest pose fails (joint2 at its motor limit, hand on the base capsules), home is allowed."""
-        plan = sk.plan_move_joints(REST, CFG['home'], LIMITS, MAX_STEP, CFG, cmd='home')
+        cfg = loose_joint4(CFG)
+        plan = sk.plan_move_joints(REST, CFG['home'], LIMITS, MAX_STEP, cfg, cmd='home')
         self.assertIsNotNone(plan.path['start_violation'])
         # Every target sent is inside the gate limits: the trajectory starts at joint2's limit.
         self.assertEqual(plan.start[1], LIMITS['joint2'][0])
@@ -399,9 +408,12 @@ class StartPose(unittest.TestCase):
         command = HOME[:5] + [-0.1]
         after = [v + 0.003 for v in HOME[:5]] + [0.3]            # gripper stopped on a cube
         start, src = sk.choose_start(after, {'command': command, 'measured': after}, 0.025)
-        self.assertEqual((start, src), (command, 'last_command'))
+        # The arm joints start from the command; the gripper is decided by keep_gripper (R2c).
+        self.assertEqual((start, src), (command[:5] + [0.3], 'last_command'))
+        self.assertEqual(sk.keep_gripper(start, after, {'command': command, 'measured': after}, 0.08),
+                         (command, 'last_command'))
         moved = list(after)
-        moved[5] = 0.6                                            # someone opened it since
+        moved[0] += 0.1                                           # the arm was moved since
         self.assertEqual(sk.choose_start(moved, {'command': command, 'measured': after}, 0.025),
                          (moved, 'measured'))
         self.assertEqual(sk.choose_start(after, None, 0.025), (after, 'measured'))
@@ -503,11 +515,43 @@ class CommandLine(unittest.TestCase):
         start = [f'{v}' for v in HOME]
         for args in (('move_to', '200', '0', '40'), ('move_by', '0', '10', '-10'),
                      ('move_joints', '0.2', '0', '0', '1.5', '0'), ('open',), ('close',), ('grip', '0.3'),
-                     ('home',)):
+                     ):
             code, out = self.run_tool(*args, '--dry-run', '--from', *start)
             with self.subTest(args=args):
                 self.assertEqual(code, 0, out)
                 self.assertEqual(out['cmd'], args[0])
+        code, out = self.run_tool('home', '--dry-run', '--from', *start)      # joint4 1.923 (R4a)
+        self.assertEqual((code, out['error']['code']), (1, 'joint4'))
+
+
+class Joint4Limit(unittest.TestCase):
+    """R4a: no command puts joint4 past move.joint4_max_rad (first real park, 2026-12-26)."""
+
+    def test_moves_are_refused_with_the_reason(self):
+        top = CFG['move']['joint4_max_rad']
+        self.assertEqual(top, 1.85)
+        start = solve6(200.0, 0.0, 60.0)
+        for plan in (lambda: sk.plan_move_to(start, (200.0, 0.0, 150.0), LIMITS, MAX_STEP, CFG),
+                     lambda: sk.plan_move_joints(start, [0.0, 0.0, -0.2, top + 0.01, 0.0], LIMITS, MAX_STEP, CFG)):
+            with self.assertRaises(sk.SkillError) as cm:
+                plan()
+            self.assertEqual((cm.exception.code, cm.exception.exit_code), ('joint4', sk.EXIT_REFUSED))
+            self.assertIn('1.85', cm.exception.detail)
+            self.assertIn('전류', str(cm.exception))
+        high = HOME                                              # already past it: may come down, may use the gripper
+        self.assertGreater(high[3], top)
+        sk.plan_move_to(high, (200.0, 0.0, 60.0), LIMITS, MAX_STEP, CFG)
+        sk.plan_gripper(high, CFG['gripper']['close'], LIMITS, MAX_STEP, CFG, 'close')
+
+    def test_park_refusal_says_how_to_switch_off(self):
+        import types
+        start = solve6(230.0, 60.0, 35.0)                        # where the first real park stuck
+        args = types.SimpleNamespace(values=[], speed=None)
+        with self.assertRaises(sk.SkillError) as cm:
+            sk.plan_park_args(args, start, LIMITS, MAX_STEP, CFG)
+        self.assertEqual(cm.exception.code, 'joint4')
+        self.assertIn('고치는 중', cm.exception.detail)
+        self.assertIn('손으로 받치고', cm.exception.detail)
 
 
 if __name__ == '__main__':

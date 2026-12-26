@@ -10,6 +10,10 @@ and top, side). With one arm (arms=(<set>,), cameras from configs/sets.yaml) it
 checks a 6-DOF step the same way: limits (reject or clamp), max_step, timeouts,
 stop.
 
+A trial starts from the measured pose, or, with the optional resume section of
+configs/dual_arm.yaml, from the last output of the previous trial when the follower
+is still near it (PolicyGate._start_reference). Both trial starts are recorded.
+
 GateNode runs in one of two ways (gate_topics):
     omx_dual  /omx_dual/<arm>/joint_trajectory (left, right paired) -> /<arm>/leader/joint_trajectory
     one set   /<set>/policy/joint_trajectory                        -> /<set>/leader/joint_trajectory
@@ -447,6 +451,7 @@ class PolicyGate:
         out_of_range: str = 'reject',
         arms: Sequence[str] = ARMS,
         cameras: Sequence[str] = CAMERAS,
+        resume: Mapping[str, Any] | None = None,
     ) -> None:
         self.arms = _check_arms(arms)
         if isinstance(cameras, (str, bytes)) or not isinstance(cameras, Sequence) or not cameras \
@@ -462,6 +467,7 @@ class PolicyGate:
         self.image_timeout_s = _positive_float(image_timeout_s, 'image_timeout_s')
         self.monitor_timeout_s = _positive_float(monitor_timeout_s, 'monitor_timeout_s')
         self.output_prefixed = bool(output_prefixed)
+        self.resume = normalize_resume(resume)
 
         self.active = False
         self.stopped = False
@@ -475,6 +481,11 @@ class PolicyGate:
         self.last_image_time: dict[str, float | None] = {cam: None for cam in self.cameras}
         self.last_motor_status_time: float | None = None
         self.motor_alarm_active = False
+
+        # Last accepted output per arm and when (kept across trials, see _start_reference),
+        # and how the present trial chose its first reference per arm.
+        self.last_output: dict[str, tuple[list[float], float] | None] = {arm: None for arm in self.arms}
+        self.start_from: dict[str, dict[str, Any]] = {}
 
         self.trial_events: list[dict[str, Any]] = []
         self._pending: collections.deque[
@@ -527,6 +538,15 @@ class PolicyGate:
         self.stop_service_detail = None
         self.arm_stop_ok = {arm: None for arm in self.arms}
         self.arm_stop_detail = {arm: None for arm in self.arms}
+        self.forget_last_output()
+
+    def forget_last_output(self) -> None:
+        """The next trial starts from the measured pose: something else may have commanded the arms.
+
+        Called on a stop (the hold sends the measured pose), after an operator reset and while
+        ./omx pose moves the arms.
+        """
+        self.last_output = {arm: None for arm in self.arms}
 
     def start_trial(self, now: float) -> None:
         """Start a new inference trial, requiring fresh current poses and inputs."""
@@ -550,6 +570,7 @@ class PolicyGate:
 
         self.trial_events = []
         self._pending.clear()
+        self.start_from = {}
 
         self._stop_action_emitted = False
         self.stop_service_ok = None
@@ -558,6 +579,7 @@ class PolicyGate:
         self.arm_stop_detail = {arm: None for arm in self.arms}
 
     def _trigger_stop(self, reason: str) -> StopAction | None:
+        self.forget_last_output()
         if not self.active:
             return None
         self.stopped = True
@@ -788,17 +810,74 @@ class PolicyGate:
             return StepDecision(False, None, err)
 
         if self.prev_target is None:
-            reference = {arm: list(self.current_pose[arm]) for arm in self.arms}
+            reference = {}
+            for arm in self.arms:
+                reference[arm], self.start_from[arm] = self._start_reference(arm, now_f)
         else:
             reference = self.prev_target
 
         clamped = clamp_step(parsed, reference, self.max_step)
         self.prev_target = clamped
+        for arm in self.arms:
+            self.last_output[arm] = (list(clamped[arm]), now_f)
         formatted = {
             arm: (self._output_names(arm), list(clamped[arm]))
             for arm in self.arms
         }
         return StepDecision(True, formatted)
+
+    def _start_reference(self, arm: str, now: float) -> tuple[list[float], dict[str, Any]]:
+        """Reference of the first step of a trial for one arm, and a record of why.
+
+        Without the resume settings: the measured pose (as before). With them, joints 1 to 5
+        start from the last output of an earlier trial when every one of them is within
+        arm_rad of it (the follower still holds that command; R3 sag is 0.03 to 0.05 rad),
+        the last output is no older than max_age_s and inside the limits. The gripper then
+        also starts from the last output when it is within gripper_rad of it, or when it
+        stopped more open than the command by up to gripper_held_rad: closing on an object
+        (the OMX gripper closes toward smaller values). Otherwise the measured value.
+        Since the follower's goal is still the last output, starting there sends nothing
+        new; starting from the measured pose would command the sag and loosen the grip.
+        """
+        measured = list(self.current_pose[arm])
+        info: dict[str, Any] = {'arm': 'measured', 'gripper': 'measured'}
+        if self.resume is None:
+            info['why'] = 'no_resume_config'
+            return measured, info
+        last = self.last_output.get(arm)
+        if last is None:
+            info['why'] = 'no_last_output'
+            return measured, info
+        values, when = last
+        info['age_s'] = round(now - when, 3)
+        if now - when > self.resume['max_age_s']:
+            info['why'] = 'old'
+            return measured, info
+        limits = self.joint_limits[arm]
+        if any(not (low <= v <= high) for v, (low, high) in zip(values, limits)):
+            info['why'] = 'last_output_out_of_range'
+            return measured, info
+        diff = [m - v for m, v in zip(measured, values)]
+        info['diff'] = [round(d, 4) for d in diff]
+        arm_moved = [JOINTS[i] for i in range(len(JOINTS) - 1) if abs(diff[i]) > self.resume['arm_rad']]
+        if arm_moved:
+            info['why'] = 'arm_moved'
+            info['moved'] = arm_moved
+            return measured, info
+        reference = list(values[:-1]) + [measured[-1]]
+        info['arm'] = 'last_output'
+        grip = diff[-1]
+        if abs(grip) <= self.resume['gripper_rad']:
+            info['gripper'] = 'last_output'
+            info['why'] = 'near'
+        elif 0.0 < grip <= self.resume['gripper_held_rad']:
+            info['gripper'] = 'last_output'
+            info['why'] = 'gripper_held'
+        else:
+            info['why'] = 'gripper_moved'
+            return reference, info
+        reference[-1] = values[-1]
+        return reference, info
 
     def process_next(self, now: float) -> StepDecision | None:
         """Check stop conditions and evaluate the oldest queued step if any."""
@@ -847,6 +926,24 @@ _SECTIONS = {
 }
 
 
+# Optional. Where a new trial starts (PolicyGate._start_reference). Without it every trial
+# starts from the measured pose.
+RESUME_KEYS = ('arm_rad', 'gripper_rad', 'gripper_held_rad', 'max_age_s')
+
+
+def normalize_resume(resume: Mapping[str, Any] | None) -> dict[str, float] | None:
+    """The resume section: every key, positive, gripper_held_rad not below gripper_rad; None stays None."""
+    if resume is None:
+        return None
+    if not isinstance(resume, Mapping) or set(resume) != set(RESUME_KEYS):
+        raise ValueError(f'resume 에는 {", ".join(RESUME_KEYS)} 만 적습니다: {resume!r}')
+    out = {k: _positive_float(resume[k], f'resume.{k}') for k in RESUME_KEYS}
+    if out['gripper_held_rad'] < out['gripper_rad']:
+        raise ValueError(f'resume.gripper_held_rad({out["gripper_held_rad"]})가 '
+                         f'gripper_rad({out["gripper_rad"]})보다 작습니다.')
+    return out
+
+
 def load_config(path: str = DEFAULT_CONFIG, arms: Sequence[str] = ARMS) -> dict[str, Any]:
     """Read configs/dual_arm.yaml. Every value is required; nothing is filled in.
 
@@ -864,7 +961,7 @@ def load_config(path: str = DEFAULT_CONFIG, arms: Sequence[str] = ARMS) -> dict[
             raise ValueError(f'{os.path.basename(path)} 을 읽지 못했습니다: {exc}') from exc
     if not isinstance(data, Mapping):
         raise ValueError(f'{os.path.basename(path)} 의 최상위는 매핑이어야 합니다.')
-    unknown = [k for k in data if k not in _SECTIONS and k != 'out_of_range']
+    unknown = [k for k in data if k not in _SECTIONS and k not in ('out_of_range', 'resume')]
     missing = [k for k in _SECTIONS if k not in data]
     if unknown or missing:
         raise ValueError(f'{os.path.basename(path)}: 알 수 없는 항목 {unknown}, 빠진 항목 {missing}')
@@ -875,6 +972,8 @@ def load_config(path: str = DEFAULT_CONFIG, arms: Sequence[str] = ARMS) -> dict[
         raise ValueError(f'out_of_range 는 {", ".join(OUT_OF_RANGE)} 중 하나입니다: {out_of_range!r}')
     config: dict[str, Any] = {'limits': data['limits'], 'max_step': data['max_step'],
                               'out_of_range': out_of_range}
+    if 'resume' in data:
+        config['resume'] = normalize_resume(data['resume'])
     for section, keys in _SECTIONS.items():
         if keys is None:
             continue
@@ -1007,7 +1106,7 @@ class GateNode:  # pragma: no cover - needs ROS and the Cyclo interfaces package
             state_timeout_s=timeouts['state_s'], image_timeout_s=timeouts['image_s'],
             monitor_timeout_s=timeouts['monitor_s'],
             out_of_range=config.get('out_of_range', 'reject'),
-            arms=self.arms, cameras=tuple(cameras))
+            arms=self.arms, cameras=tuple(cameras), resume=config.get('resume'))
         self.settings = config['gate']
         self.pairer = StepPairer(self.settings['pair_window_s'])
         self.trial = 0
@@ -1082,6 +1181,7 @@ class GateNode:  # pragma: no cover - needs ROS and the Cyclo interfaces package
 
     def on_pose_active(self, msg) -> None:
         self.pose_until = self.now() + POSE_HOLD_OFF_S
+        self.gate.forget_last_output()
 
     def on_policy(self, arm: str, msg) -> None:
         now = self.now()
@@ -1122,6 +1222,11 @@ class GateNode:  # pragma: no cover - needs ROS and the Cyclo interfaces package
             self.reject(decision.reason or '목표를 보내지 않음')
             return
         self.record['accepted'] += 1
+        if 'start_from' not in self.record and self.gate.start_from:
+            self.record['start_from'] = dict(self.gate.start_from)
+            self.log.info(f'Trial {self.trial} starts from: ' + ', '.join(
+                f'{a} arm {v["arm"]}, gripper {v["gripper"]} ({v["why"]})'
+                for a, v in self.gate.start_from.items()))
         for arm_name, when in times:
             names, positions = decision.targets[arm_name]
             self.send(arm_name, names, positions, when)
@@ -1152,7 +1257,7 @@ class GateNode:  # pragma: no cover - needs ROS and the Cyclo interfaces package
             'reject_reasons': {}, 'late_messages': 0, 'guard_events': [],
         }
         self.log.info(f'Trial {self.trial} started. Reading the present pose of '
-                      f'{", ".join(self.arms)} again.')
+                      f'{", ".join(self.arms)} again (start from the last output only near it, see resume).')
         return True
 
     def reject(self, reason: str) -> None:

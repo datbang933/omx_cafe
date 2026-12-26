@@ -1,0 +1,526 @@
+"""R4b: cube in the top picture -> taught arm poses (scripts/cube_map.py), on a real picture and a sagging fake arm."""
+import json
+import math
+import os
+import sys
+import threading
+import unittest
+
+import cv2
+import numpy as np
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.dirname(HERE))
+sys.path.insert(0, HERE)
+
+import arm_ik  # noqa: E402
+import cube_map as cm  # noqa: E402
+import teach_replay as tr  # noqa: E402
+from test_arm_skill import SKILL_EXAMPLE  # noqa: E402
+from test_teach_replay import CFG, COMMANDS, CUBE, LIMITS, OPEN, SET, SHUT, Base, Term, leader_link, q_at  # noqa: E402
+
+PHOTO = cv2.imread(os.path.join(HERE, 'data', 'top_three_cubes.jpg'))      # 2026-12-26: three cubes, a glass cup
+CUBES = [(147, 313), (209, 320), (268, 319)]
+SPOTS = [(x, y) for x in (175, 210, 245) for y in (25, 65, 105)]              # mm, base frame
+CLEAR = arm_ik.solve(150, 40, 170, pitch_deg=60, limits=LIMITS).q + [OPEN]
+
+
+def bare():
+    out = PHOTO.copy()
+    for u, v in CUBES:
+        out[v - 24:v + 24, u - 24:u + 24] = PHOTO[v + 26:v + 74, u - 24:u + 24]
+    return out
+
+
+BARE = bare()
+
+
+def with_cubes(*places, angle=0.0):
+    """The bare picture with the middle cube of the real one pasted at (u, v)."""
+    out = BARE.astype(float)
+    patch = PHOTO[320 - 24:320 + 24, 209 - 24:209 + 24].astype(float)
+    weight = cv2.GaussianBlur(cv2.rectangle(np.zeros((48, 48), np.float32), (6, 6), (40, 40), 1.0, -1), (5, 5), 0)
+    for u, v in places:
+        m = cv2.getRotationMatrix2D((23.08, 23.7), -angle, 1.0)         # the cube's centre in the patch
+        m[:, 2] += (u - 23.08, v - 23.7)
+        w = cv2.warpAffine(weight, m, (640, 480))[..., None]
+        out = out * (1 - w) + cv2.warpAffine(patch, m, (640, 480)) * w
+    return out.astype(np.uint8)
+
+
+CUP = (304, 180)                                          # the cup of the real picture
+
+
+def cup_moved(image, right, down):
+    """The picture with the cup (and what is close around it) moved."""
+    (u, v), r = CUP, 66
+    out = image.copy()
+    out[v - r:v + r, u - r:u + r] = image[v + 105 - r:v + 105 + r, u - r:u + r]
+    if right is not None:
+        out[v + down - r:v + down + r, u + right - r:u + right + r] = image[v - r:v + r, u - r:u + r]
+    return out
+
+
+def pixel(x, y):
+    """A camera about 0.8 m up, turned and tilted a little: base frame mm -> picture."""
+    a = math.radians(2.0)
+    fx, fy = math.cos(a) * y + math.sin(a) * x, math.cos(a) * x - math.sin(a) * y
+    w = 1.0 + 6e-5 * fx - 8e-5 * fy
+    return 95 + 1.03 * fx / w, 60 + 1.03 * fy / w
+
+
+def give_camera(link, picture):
+    """picture() -> image, sent as jpg at every look."""
+    class Frames:
+        def get(self, camera):
+            return (link.now(), 'jpeg', cv2.imencode('.jpg', picture())[1].tobytes()) if camera == 'top' else None
+    link.lock, link.frames = threading.Lock(), Frames()
+    return link
+
+
+def sag(cmd):
+    """More with the arm stretched out: up to 0.07 rad, as measured on the arm (R3)."""
+    reach = math.sin(cmd[1]) + math.sin(cmd[1] + cmd[2])
+    return [0.0, 0.03 + 0.015 * reach, 0.03 + 0.01 * reach, 0.01, 0.0, 0.0]
+
+
+def tip(command):
+    return np.array(arm_ik.fk(np.add(command, sag([*command, 0])[:len(command)])[:5])['tcp_mm'])
+
+
+def reach(x, y, z, pitch, roll):
+    """The command that brings the sagging hand to (x, y, z): what a person does with the leader."""
+    goal = np.array([x, y, z], float)
+    aim = goal.copy()
+    for _ in range(8):
+        q = arm_ik.solve(*aim, pitch_deg=pitch, roll=roll, limits=LIMITS, self_check=False).q
+        aim += goal - tip(q)
+    return q
+
+
+def taught_spots(rng, places=SPOTS, noise=1.0):
+    """The nine spots with a hand that is off by about 1.5 mm, 4 degrees, and a picture off by 0.5 px."""
+    spots = []
+    for x, y in places:
+        spot = {}
+        dx, dy = rng.normal(0, 1.5 * noise, 2)
+        pitch, turn = 82 - 0.15 * (math.hypot(x, y) - 200) + rng.normal(0, 4 * noise), rng.normal(0, 0.05 * noise)
+        for name, z, grip in (('above_cube', 75, OPEN), ('at_cube', 22, OPEN), ('grasp', 22, SHUT)):
+            e = rng.normal(0, 0.7 * noise, 3)
+            q = reach(x + dx + e[0], y + dy + e[1], z + 1.5 * e[2], min(pitch, 89), math.atan2(y, x) + turn)
+            spot[name] = {'command': [*q, grip],
+                          'measured': [*np.add(q, sag([*q, 0])[:5]), CUBE if name == 'grasp' else grip]}
+        u, v = np.add(pixel(x, y), rng.normal(0, 0.5 * noise, 2))
+        spot['cube'] = {'u': float(u), 'v': float(v), 'angle': 4.0, 'side': 28.0, 'score': 1.0}
+        spots.append(spot)
+    return spots
+
+
+def new_places(rng, n=10):
+    return [(x, y) for x, y in zip(rng.uniform(178, 242, n), rng.uniform(28, 102, n))]
+
+
+class Find(unittest.TestCase):
+
+    def test_the_real_picture(self):
+        found = sorted((c['u'], c['v']) for c in cm.find_cubes(PHOTO))
+        self.assertEqual(len(found), 3, found)               # the cup and the strawberry are not among them
+        for got, true in zip(found, CUBES):
+            self.assertLess(math.dist(got, true), 2.5)
+        with self.assertRaisesRegex(cm.CubeError, '3개'):
+            cm.one_cube(PHOTO)
+
+    def test_one_none_two(self):
+        self.assertEqual(cm.find_cubes(BARE), [])
+        with self.assertRaisesRegex(cm.CubeError, '찾지 못'):
+            cm.one_cube(BARE)
+        with self.assertRaisesRegex(cm.CubeError, '2개'):
+            cm.one_cube(with_cubes((150, 250), (230, 330)))
+        for place in ((150.4, 250.2), (208, 319.7), (120, 340.6), (400, 330), (180, 200)):
+            for light in (0.55, 1.0):
+                cube = cm.one_cube((with_cubes(place) * light).astype(np.uint8))
+                self.assertLess(math.dist((cube['u'], cube['v']), place), 1.5, (place, light))
+
+    def test_angle(self):
+        for angle in (-35, -15, 0, 10, 25, 40):
+            cube = cm.one_cube(with_cubes((200, 300), angle=angle))
+            self.assertLess(abs(cm.turn(cube['angle'], 4.3 + angle)), 5.0, angle)
+
+    def test_half_hidden_is_not_a_cube(self):
+        image = with_cubes((200, 300))
+        image[270:330, 205:260] = 20
+        self.assertEqual(cm.find_cubes(image), [])
+
+    def test_camera_shift(self):
+        a, b = with_cubes((150, 250)), with_cubes((230, 330))
+        self.assertLess(cm.camera_shift(a, b)[0], 0.5)
+        moved = cv2.warpAffine(b, np.float32([[1, 0, 5], [0, 1, -3]]), (640, 480))
+        self.assertAlmostEqual(cm.camera_shift(a, moved)[0], math.hypot(5, 3), delta=1.0)
+        self.assertIsNone(cm.camera_shift(a, np.zeros_like(a))[0])
+
+
+class Fits(unittest.TestCase):
+
+    def errors(self, seed, kind=None):
+        """mm of the sagged hand from the cube at ten new places: (sideways, height), and the kind used."""
+        rng = np.random.default_rng(seed)
+        spots = taught_spots(rng)
+        kind = kind or cm.choose_fit(spots)[0]
+        fit = cm.Fit(spots, kind)
+        out = []
+        for x, y in new_places(rng):
+            poses = fit.poses(np.add(pixel(x, y), rng.normal(0, 0.5, 2)))
+            for name in ('at_cube', 'grasp'):
+                d = tip(poses[name]['command']) - (x, y, 22)
+                out.append((math.hypot(d[0], d[1]), abs(d[2])))
+        return np.array(out), kind
+
+    def test_exact_teaching_gives_small_errors(self):
+        rng = np.random.default_rng(0)
+        fit = cm.Fit(taught_spots(rng, noise=0.0), 'cart')
+        for x, y in new_places(rng):
+            d = tip(fit.poses(pixel(x, y))['grasp']['command']) - (x, y, 22)
+            self.assertLess(np.abs(d).max(), 2.5)
+
+    def test_new_places_after_nine_taught_ones(self):
+        every = [self.errors(seed)[0] for seed in range(10)]
+        worst = np.vstack(every).max(axis=0)
+        self.assertLess(worst[0], 5.0)
+        self.assertLess(worst[1], 3.0)
+        self.assertLess(np.median(np.vstack(every)[:, 0]), 2.5)
+
+    def test_a_bad_spot_is_pointed_out(self):
+        spots = taught_spots(np.random.default_rng(3), noise=0.3)
+        spots[4]['cube']['u'] += 25.0
+        kind, errors = cm.choose_fit(spots)
+        self.assertEqual(int(cm.spot_errors(errors[kind]).argmax()), 4)
+
+    def test_height_guard(self):
+        fit = cm.Fit(taught_spots(np.random.default_rng(1), noise=0.0), 'cart')
+        fit.phase['grasp']['z'][0] -= 8.0
+        with self.assertRaisesRegex(cm.CubeError, '낮습니다'):
+            fit.poses(pixel(210, 65))
+
+
+class Flow(Base):
+    """The commands, from teaching to picking."""
+
+    def setUp(self):
+        super().setUp()
+        with open(self.sets, 'a', encoding='utf-8') as f:
+            f.write('cameras:\n  top:\n    device: x\n')
+
+    def cube(self, *args, link=None, term=None):
+        term = term or Term()
+        code, out = cm.run([args[0], '--config', SKILL_EXAMPLE, *args[1:], '--gate-config', self.gate, '--sets-file', self.sets,
+                            '--dir', self.taught, '--state-dir', os.path.join(self.d, 'state')], term, lambda *a: link)
+        return code, out, str(term)
+
+    def store(self):
+        return cm.Store(self.taught, SET)
+
+    def fill(self, seed=5):
+        """Nine spots in the file, and lift, above_cup, release of ./omx teach."""
+        self.teach({n: COMMANDS[n] for n in ('lift', 'above_cup', 'release')})
+        store = self.store()
+        store.spots = dict(enumerate(taught_spots(np.random.default_rng(seed)), 1))
+        store.clear = {'command': CLEAR, 'measured': [*np.add(CLEAR[:5], sag(CLEAR)[:5]), OPEN]}
+        store.picture('reference.jpg', BARE)
+        store.write()
+
+    def arm(self, *places, cube=True, start=None, picture=None):
+        link = self.alone(start, cube)
+        link.name, link.pubs = 'cube_map', (['cube_map'], ['policy_gate'])
+        return give_camera(link, picture or (lambda: with_cubes(*places)))
+
+    def test_teach_a_spot_again_and_delete(self):
+        q = {n: reach(210, 45, z, 80, 0.2) + [g] for n, z, g in
+             (('above_cube', 75, OPEN), ('at_cube', 22, OPEN), ('grasp', 22, SHUT))}
+        link = give_camera(leader_link(CLEAR), lambda: with_cubes(pixel(210, 45)))
+        order = [CLEAR, q['above_cube'], q['above_cube'], q['at_cube'], q['at_cube'], q['grasp'], q['grasp']]
+        poses = iter(order)
+
+        def lead():
+            command = next(poses, order[-1])
+            link.gripper_stop = CUBE
+            link.lead(command)
+        # The third Enter (still above the cube) and the fifth (not closed) are refused; b goes back one step.
+        code, _, text = self.cube('teach', '2', link=link, term=Term(['', '', '', '', '', 'b', ''], lead))
+        self.assertEqual(code, 1, text)              # input ended before the grasp: nothing kept
+        self.assertEqual(self.store().spots, {})
+        self.assertIn('충분히 낮지 않습니다', text)
+        self.assertIn('꼭 쥐세요', text)
+        poses = iter([CLEAR, *q.values()])
+        code, _, text = self.cube('teach', '2', link=link, term=Term([''] * 4, lead))
+        self.assertEqual(code, 0, text)
+        spot = self.store().spots[2]
+        np.testing.assert_allclose(spot['grasp']['command'], q['grasp'], atol=1e-4)
+        self.assertLess(math.dist((spot['cube']['u'], spot['cube']['v']), pixel(210, 45)), 1.5)
+        np.testing.assert_allclose(self.store().clear['command'], CLEAR, atol=1e-4)
+        self.assertTrue(os.path.exists(os.path.join(self.taught, f'{SET}.cube', 'spot_02_found.jpg')))
+        self.assertEqual(self.cube('teach', '--delete', '7')[0], 1)
+        self.assertEqual(self.cube('teach', '--delete', '2')[0], 0)
+        self.assertEqual(self.store().spots, {})
+        with open(os.path.join(self.taught, f'{SET}.cube.history.jsonl'), encoding='utf-8') as f:
+            self.assertEqual(json.loads(f.readline())['spot'], 2)
+
+    def test_teach_wants_one_cube_the_same_way_round(self):
+        self.fill()
+        for picture, word in ((BARE, '찾지 못'), (with_cubes((150, 250), (230, 330)), '2개'),
+                              (with_cubes((150, 250), angle=25), '같은 방향'),
+                              (np.roll(with_cubes((150, 250)), 6, axis=1), '움직인 것')):
+            link = give_camera(leader_link(CLEAR), lambda p=picture: p)
+            code, _, text = self.cube('teach', '10', link=link, term=Term(['', 'q']))
+            self.assertEqual(code, 1)
+            self.assertIn(word, text)
+
+    def test_fit_prints_every_spot(self):
+        self.fill()
+        code, out, text = self.cube('fit')
+        self.assertEqual(code, 0, text)
+        self.assertEqual(len(out['spots']), 9)
+        self.assertLess(out['median_mm'], 6.0)
+        self.assertIn('관절 1차식', text)
+        self.assertEqual(set(out['paths']), {'1', '4'}, text)      # these stand within a hand's width of the cup
+        self.assertIn('컵 자리 위', out['paths']['1'])
+        store = self.store()
+        store.spots = {n: store.spots[n] for n in (1, 2, 3)}
+        store.write()
+        self.assertEqual(self.cube('fit')[0], 1)
+
+    def test_a_hand_dipping_while_it_closes_is_refused_as_in_replay(self):
+        """Leaning at the cube, upright when closed: the fingers swing some mm below both on the way."""
+        self.fill()
+        store = self.store()
+        for (x, y), spot in zip(SPOTS, store.spots.values()):
+            q = reach(x, y, 22, 35, math.atan2(y, x))
+            spot['at_cube'] = {'command': [*q, OPEN], 'measured': [*np.add(q, sag([*q, 0])[:5]), OPEN]}
+        store.write()
+        code, out, text = self.cube('fit')
+        self.assertEqual(code, 0, text)
+        self.assertIn('grasp: 집게를 닫으며', out['paths']['5'])
+        link = self.arm(pixel(200, 70), start=self.store().clear['measured'])
+        code, out, text = self.cube('pick', link=link)
+        self.assertEqual((code, link.published), (tr.sk.EXIT_REFUSED, []), text)
+        self.assertIn('grasp: 집게를 닫으며', text)
+
+    def test_pick_goes_to_the_cube_and_back_to_the_clear_pose(self):
+        self.fill()
+        x, y = 200, 70
+        link = self.arm(pixel(x, y), start=tr.FOLDED)
+        code, out, text = self.cube('pick', '--dry-run', link=link)
+        self.assertEqual(code, 0, text)
+        self.assertEqual(link.published, [])
+        code, out, text = self.cube('pick', link=link)
+        self.assertEqual(code, 0, text)
+        steps = [d['step'] for d in out['done']]
+        self.assertEqual(steps[:7], ['above_cube(팔)', *tr.POSES])
+        self.assertEqual(steps[-2:], ['대기 자세(돌아오기)', '집게 벌리기'])
+        sent = next(d for d in out['done'] if d['step'] == 'grasp')['sent_q']
+        self.assertLess(np.abs(tip(sent[:5]) - (x, y, 22)).max(), 6.0)
+        everything = np.array(link.published)
+        self.assertLessEqual(everything[:, 3].max(), CFG['move']['joint4_max_rad'])
+        self.assertLessEqual(np.abs(np.diff(everything[:, :5], axis=0)).max() * 100.0, 0.15 * 1.001)
+        code, out, text = self.cube('pick', link=link)              # again, from the clear pose
+        self.assertEqual(code, 0, text)
+        self.assertNotIn('대기 자세 (', text)
+
+    def test_pick_refuses_before_going_to_the_cube(self):
+        self.fill()
+        inside = pixel(200, 70)
+        for picture, word in ((BARE, '찾지 못'), (with_cubes(inside, (330, 330)), '2개'),
+                              (with_cubes(pixel(200, 150)), '범위 밖'), (with_cubes(inside, angle=25), '돌아가'),
+                              (np.roll(with_cubes(inside), 6, axis=1), '움직인 것')):
+            for mode in (['--dry-run'], []):
+                with self.subTest(word=word, mode=mode):
+                    link = self.arm(picture=lambda p=picture: p, start=self.store().clear['measured'])
+                    code, _, text = self.cube('pick', *mode, link=link)
+                    self.assertEqual(code, 1, text)
+                    self.assertIn(word, text)
+                    self.assertEqual(link.published, [])
+
+    def test_pick_stops_with_nothing_in_the_gripper(self):
+        self.fill()
+        link = self.arm(pixel(200, 70), cube=False)
+        code, out, text = self.cube('pick', link=link)
+        self.assertEqual(code, 1, text)
+        self.assertEqual(out['failed_step'], 'grasp')
+        self.assertEqual(out['done'][-1]['step'], 'grasp')
+        code, _, text = self.cube('pick', link=self.arm(pixel(200, 70), start=link.q))    # and on from there
+        self.assertEqual(code, 0, text)
+
+    def test_an_empty_gripper_is_told_from_a_nearly_closed_one(self):
+        """Measured on the arm: 0.04 with the cube between the fingers, closed at about -0.11 without."""
+        self.fill()
+        store = self.store()
+        for spot in store.spots.values():
+            spot['grasp']['measured'][5] = 0.04
+        store.write()
+        lift = tr.load_poses(self.taught, SET)['lift']
+        lift['measured'][5] = 0.04
+        tr.save_pose(self.taught, SET, 'lift', lift)
+        code, out, text = self.cube('pick', link=self.arm(pixel(200, 70), cube=False))
+        self.assertEqual((code, out.get('failed_step')), (1, 'grasp'), text)
+
+    def test_pick_stops_when_the_arm_does_not_arrive(self):
+        self.fill()
+        link = self.arm(pixel(200, 70), start=self.store().clear['measured'])
+        link.stuck = (0, 0.27)               # joint 1 does not turn as far as the cube
+        code, out, text = self.cube('pick', link=link)
+        self.assertEqual(code, 4, text)
+        self.assertIn('더 보내지 않습니다', text)
+
+    def test_pick_needs_the_taught_cup(self):
+        self.fill()
+        os.remove(tr.pose_file(self.taught, SET))
+        code, _, text = self.cube('pick', '--dry-run', link=self.arm(pixel(200, 70)))
+        self.assertEqual(code, 2)
+        self.assertIn('lift', text)
+
+    def with_cup(self, picture=BARE):
+        """As fill, the taught cup under the hand of above_cup, and its picture with the last spot."""
+        self.fill()
+        self.teach({'above_cup': q_at(118, 200, 165, SHUT, 60), 'release': q_at(118, 200, 165, OPEN, 60)})
+        self.store().picture('spot_09.jpg', picture)
+
+    def test_the_cube_is_dropped_over_the_cup_with_the_arm_standing(self):
+        self.with_cup()
+        link = self.arm(pixel(200, 70), start=self.store().clear['measured'])
+        code, out, text = self.cube('pick', link=link)
+        self.assertEqual(code, 0, text)
+        sent = {d['step']: d['sent_q'] for d in out['done']}
+        self.assertEqual(sent['release'][:5], sent['above_cup'][:5])
+        self.assertAlmostEqual(sent['release'][5], CUBE + CFG['pick']['open_by_rad'], places=2)
+        self.assertEqual(sent['대기 자세(돌아오기)'][5], sent['release'][5])          # not wider on the way out
+        self.assertEqual(list(sent)[-2:], ['대기 자세(돌아오기)', '집게 벌리기'])
+        self.assertAlmostEqual(sent['집게 벌리기'][5], OPEN, places=3)
+        self.assertEqual(out['cup'], {'reference': 'spot_09.jpg', 'before_px': [0, 0], 'after_px': [0, 0], 'moved_px': [0, 0]})
+
+    def test_a_gripper_that_hardly_opens_does_not_leave_with_the_cube(self):
+        self.with_cup()
+        link = self.arm(pixel(200, 70), start=self.store().clear['measured'])
+        base = link.sleep
+
+        def sleep(seconds):
+            base(seconds)
+            if link.published and abs(link.published[-1][5] - CUBE - CFG['pick']['open_by_rad']) < 0.02:
+                link.q[5] = CUBE + 0.03
+        link.sleep = sleep
+        code, out, text = self.cube('pick', link=link)
+        self.assertEqual((code, out.get('failed_step')), (4, 'release'), text)
+
+    def test_the_old_release_can_be_set(self):
+        self.with_cup()
+        config = os.path.join(self.d, 'skill.yaml')
+        with open(SKILL_EXAMPLE, encoding='utf-8') as f, open(config, 'w', encoding='utf-8') as g:
+            g.write(f.read().replace('release: in_place', 'release: taught'))
+        link = self.arm(pixel(200, 70), start=self.store().clear['measured'])
+        code, out, text = self.cube('pick', '--config', config, link=link)
+        self.assertEqual(code, 0, text)
+        self.assertEqual([d['step'] for d in out['done']][-3:], ['release', 'above_cup(돌아오기)', '대기 자세(돌아오기)'])
+        release = tr.load_poses(self.taught, SET)['release']['command']
+        np.testing.assert_allclose(out['done'][-3]['sent_q'], release, atol=1e-3)
+
+    def offset_config(self, offset):
+        config = os.path.join(self.d, 'skill_offset.yaml')
+        with open(SKILL_EXAMPLE, encoding='utf-8') as f, open(config, 'w', encoding='utf-8') as g:
+            g.write(f.read().replace('above_cup_offset_mm: [0, 0, 0]', f'above_cup_offset_mm: {offset}'))
+        return config
+
+    def test_above_cup_is_moved_by_the_offset(self):
+        self.with_cup()
+        with open(tr.pose_file(self.taught, SET), encoding='utf-8') as f:
+            file = f.read()
+        old = json.loads(file)['poses']['above_cup']['command']
+        link = self.arm(pixel(200, 70), start=self.store().clear['measured'])
+        code, out, text = self.cube('pick', '--config', self.offset_config([12, -4, 10]), link=link)
+        self.assertEqual(code, 0, text)
+        sent = {d['step']: d['sent_q'] for d in out['done']}
+        moved = np.subtract(arm_ik.fk(sent['above_cup'])['tcp_mm'], arm_ik.fk(old)['tcp_mm'])
+        np.testing.assert_allclose(moved, [12, -4, 10], atol=0.1)
+        self.assertAlmostEqual(sent['above_cup'][4], old[4], places=3)
+        self.assertAlmostEqual(sum(sent['above_cup'][1:4]), sum(old[1:4]) + math.radians(out['above_cup']['tilt_deg']), places=3)
+        self.assertEqual(sent['release'][:5], sent['above_cup'][:5])
+        self.assertEqual(out['above_cup']['offset_mm'], [12, -4, 10])
+        self.assertIn('x +12, y -4, z +10 mm', text)
+        with open(tr.pose_file(self.taught, SET), encoding='utf-8') as f:
+            self.assertEqual(f.read(), file)                     # what was taught stays
+
+    def test_the_moved_above_cup_of_the_real_arm(self):
+        """Taught 2026-12-26. With the hand kept as it was joint 4 would go to 1.97 rad: tilted as little as needed."""
+        real = {'command': [0.82682, -0.10584, -0.4648, 1.82237, -0.08437, -0.19942],
+                'measured': [0.84216, -0.05983, -0.43718, 1.8193, -0.08283, 0.04449]}
+        cfg = {**CFG, 'pick': {**CFG['pick'], 'above_cup_offset_mm': [15, 0, 10]}}
+        out = {}
+        new = cm.move_above_cup({'above_cup': real}, LIMITS, cfg, lambda _: None, out)['above_cup']
+        np.testing.assert_allclose(np.subtract(arm_ik.fk(new['command'])['tcp_mm'], arm_ik.fk(real['command'])['tcp_mm']),
+                                   [15, 0, 10], atol=1e-6)
+        self.assertLessEqual(new['command'][3], CFG['move']['joint4_max_rad'])
+        self.assertLess(abs(out['above_cup']['tilt_deg']), 4.0)
+        np.testing.assert_allclose(np.subtract(new['measured'], real['measured']),
+                                   np.subtract(new['command'], real['command']), atol=1e-9)
+        # The cup check goes with the hand, and is not lower than before.
+        (_, before), (centre, after) = cm.cup_of({'above_cup': real}, LIMITS, cfg), cm.cup_of({'above_cup': new}, LIMITS, cfg)
+        np.testing.assert_allclose(centre, arm_ik.fk(new['command'])['tcp_mm'][:2])
+        self.assertGreater(after, before)
+
+    def test_no_offset_changes_nothing_and_a_bad_one_is_refused(self):
+        taught, out = {'above_cup': {}}, {}
+        self.assertIs(cm.move_above_cup(taught, LIMITS, CFG, None, out), taught)
+        self.assertEqual(out, {})
+        self.with_cup()
+        for offset in ([0, 0, -5], [40, 0, 0], [1, 2], '5'):
+            link = self.arm(pixel(200, 70), start=self.store().clear['measured'])
+            code, _, text = self.cube('pick', '--config', self.offset_config(offset), link=link)
+            self.assertEqual((code, link.published), (2, []), text)
+            self.assertIn('above_cup_offset_mm', text)
+
+    def test_an_offset_out_of_reach_is_refused_before_anything_moves(self):
+        self.with_cup()
+        self.teach({'above_cup': q_at(330, 0, 165, SHUT, 40), 'release': q_at(330, 0, 165, OPEN, 40)})
+        link = self.arm(pixel(200, 70))
+        code, _, text = self.cube('pick', '--config', self.offset_config([28, 0, 0]), link=link)
+        self.assertEqual((code, link.published), (1, []), text)
+        self.assertIn('pick.above_cup_offset_mm', text)
+
+    def test_a_moved_cup_is_refused_before_anything_moves(self):
+        self.with_cup()
+        scene = with_cubes(pixel(200, 70))
+        for start in (tr.FOLDED, self.store().clear['measured']):
+            for shift, words in (((-12, 0), ('왼쪽 12 px', '오른쪽 12 px')), ((0, 70), ('아래 70 px', '위 70 px'))):
+                for mode in (['--dry-run'], []):
+                    with self.subTest(shift=shift, mode=mode):
+                        link = self.arm(start=start, picture=lambda: cup_moved(scene, *shift))
+                        code, out, text = self.cube('pick', *mode, link=link)
+                        self.assertEqual((code, link.published), (1, []), text)
+                        self.assertEqual(out['cup_px'], list(shift))
+                        for word in words:
+                            self.assertIn(word, text)
+        link = self.arm(start=start, picture=lambda: cup_moved(scene, 5, -3))
+        self.assertEqual(self.cube('pick', '--dry-run', link=link)[0], 0)
+
+    def test_a_cup_pushed_by_the_pick_is_told(self):
+        self.with_cup()
+        scene = with_cubes(pixel(200, 70))
+        link = self.arm(start=self.store().clear['measured'],
+                        picture=lambda: cup_moved(scene, -9 if len(link.published) > 1000 else 2, 0))
+        code, out, text = self.cube('pick', link=link)
+        self.assertEqual(code, 0, text)
+        self.assertEqual((out['cup']['before_px'], out['cup']['moved_px']), ([2, 0], [-11, 0]))
+        self.assertIn('이번에 밀린 거리: 왼쪽 11 px', text)
+        self.assertIn('오른쪽 9 px', text)
+
+    def test_no_cup_is_only_a_warning(self):
+        for taught, now in ((cup_moved(BARE, None, 0), BARE), (BARE, cup_moved(BARE, None, 0))):
+            self.with_cup(taught)
+            scene = with_cubes(pixel(200, 70))
+            picture = scene if now is BARE else cup_moved(scene, None, 0)
+            link = self.arm(start=self.store().clear['measured'], picture=lambda: picture)
+            code, out, text = self.cube('pick', link=link)
+            self.assertEqual(code, 0, text)
+            self.assertIsNone(out['cup']['before_px'])
+            self.assertIn('컵 자리를 확인하지 못했습니다', text)
+
+
+if __name__ == '__main__':
+    unittest.main()
