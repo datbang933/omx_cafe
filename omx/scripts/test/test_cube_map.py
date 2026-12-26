@@ -667,5 +667,84 @@ class SeveralCubes(Bench):
         self.assertEqual([(r['cube_no'], r['ok'], r['failed_step']) for r in cm.records(out)], [(1, False, 'grasp')])
 
 
+class Stacked(Bench):
+    """pick --stacked 2: the upper cube of a stack first, then the lower one as any other."""
+
+    NEAR, FAR = SeveralCubes.NEAR, SeveralCubes.FAR
+    scene, standing, sent_to = SeveralCubes.scene, SeveralCubes.standing, SeveralCubes.sent_to
+
+    def seen(self, place):
+        """Where the camera sees the top of a stack that stands at place: under() backwards."""
+        part = cm.CUBE_MM / cm.CAMERA_ABOVE_MM
+        return tuple((p - f * part) / (1 - part) for p, f in zip(pixel(*place), cm.CAMERA_FOOT_PX))
+
+    def stack(self, link, place, *after):
+        """The stack until the first release, then the cubes of after, one less after every other release."""
+        def picture():
+            open_ = np.array([q[5] > CUBE + 0.05 and q[0] > 0.9 for q in link.published] or [False])
+            dropped = int((open_[1:] & ~open_[:-1]).sum())
+            return with_cubes(*([self.seen(place)] if not dropped else [*map(lambda c: pixel(*c), after[dropped - 1:]), CUP]))
+        return give_camera(link, picture)
+
+    def test_both_go_into_the_cup(self):
+        self.with_cup()
+        for start in (tr.FOLDED, self.store().clear['measured']):
+            link = self.stack(self.standing(start=start), self.NEAR, (188, 62))
+            code, out, text = self.cube('pick', '--stacked', '2', '--dry-run', link=link)
+            self.assertEqual((code, link.published), (0, []), text)
+            self.assertEqual((text.count('통과: grasp'), text.count('통과: 곧게 올리기')), (2, 1), text)
+            code, out, text = self.cube('pick', '--stacked', '2', link=link)
+            self.assertEqual((code, out['placed']), (0, 2), text)
+            high, low = ({d['step']: d['sent_q'] for d in p['done']} for p in out['picks'])
+            self.sent_to(out['picks'][0], self.NEAR)
+            self.sent_to(out['picks'][1], (188, 62))
+            self.assertAlmostEqual(tip(high['grasp'][:5])[2] - tip(low['grasp'][:5])[2], 23.0, delta=2.0)
+            self.assertNotIn('곧게 올리기', low)
+            self.assertLess(out['picks'][0]['lower_moved_mm'], 7.0)
+            self.assertEqual([(r['ok'], r['stacked']) for r in cm.records(out)], [(True, True)] * 2)
+
+    def test_the_upper_cube_goes_straight_up(self):
+        self.with_cup()
+        store, taught = self.store(), tr.load_poses(self.taught, SET)
+        poses = cm.Fit(cm.usable_spots(store), 'cart').poses(pixel(*self.NEAR))
+        high, legs = cm.plan_upper(poses, taught, store.clear, tr.replay_command(CLEAR, LIMITS), LIMITS,
+                                   tr.sk.load_gate_values(SET, self.gate)[1], CFG)
+        for name in cm.PHASES:
+            a, b = (arm_ik.fk(p[name]['command']) for p in (poses, high))
+            np.testing.assert_allclose(np.subtract(b['tcp_mm'], a['tcp_mm']), (0, 0, 23), atol=0.01)
+            self.assertAlmostEqual(a['pitch_deg'], b['pitch_deg'], places=4)
+        names = [p.cmd for p in legs]
+        up = legs[names.index('grasp') + 1]
+        self.assertEqual((up.cmd, names[names.index('grasp') + 2]), ('곧게 올리기', 'lift'))
+        way = np.array([arm_ik.fk(q[:5])['tcp_mm'] for q in tr.sk.path_samples(up.start, up.target, 0.01)]) - arm_ik.fk(up.start[:5])['tcp_mm']
+        self.assertAlmostEqual(way[-1, 2], cm.STRAIGHT_UP_MM, places=2)
+        self.assertLess(np.hypot(way[:, 0], way[:, 1]).max(), 2.0)
+
+    def test_the_wrong_number_afterwards_stops(self):
+        self.with_cup()
+        for after, word in (((), '0개 보입니다'), (((185, 60), (241, 60)), '2개 보입니다')):
+            link = self.stack(self.standing(), self.NEAR, *after)
+            code, out, text = self.cube('pick', '--stacked', '2', link=link)
+            self.assertEqual((code, out['placed'], len(out['picks'])), (1, 0, 1), text)
+            self.assertIn(word, text)
+
+    def test_refused_before_anything_moves(self):
+        self.with_cup()
+        for places, word in (([], '0개'), ([self.NEAR, self.FAR], '2개'), ([(262, 60)], '옮기세요')):
+            link = self.scene(self.standing(), places)
+            code, _, text = self.cube('pick', '--stacked', '2', link=link)
+            self.assertEqual((code, link.published), (1, []), text)
+            self.assertIn(word, text)
+        for more in (['--count', '2'], ['--count', '1']):
+            with self.assertRaises(SystemExit):
+                cm.parse_args(['pick', '--stacked', '2', *more])
+
+    def test_nothing_in_the_gripper_stops(self):
+        self.with_cup()
+        link = self.stack(self.standing(cube=False), self.NEAR)
+        code, out, text = self.cube('pick', '--stacked', '2', link=link)
+        self.assertEqual((code, out['placed'], out['failed_step']), (1, 0, 'grasp'), text)
+
+
 if __name__ == '__main__':
     unittest.main()

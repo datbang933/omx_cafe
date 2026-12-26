@@ -8,6 +8,8 @@
                  and the same gate as replay. Lift and cup are the poses of ./omx teach. The cube is dropped by opening
                  the gripper a little over the cup (pick.release in configs/skill.yaml: taught = go to release).
                  --count N: N cubes one after the other, a new photo for each, never low over the others.
+                 --stacked 2: two cubes standing on each other, the upper one first (STACKED below).
+    stack        the same start with two cubes on the mat: one is put on top of the other (docs/plan S1).
 
 What is fitted is the COMMAND, as replay sends it: the sag under load is inside the taught values, so no true
 hand height is needed. The cube always lies on the mat, so its centre in the picture fixes where it is.
@@ -15,7 +17,7 @@ Valid for this arm, this camera mount and one cube, inside the hull of the taugh
 as it was when taught.
 
 Files in --dir (outside git): <set>.cube.json, replaced or deleted spots in <set>.cube.history.jsonl,
-pictures in <set>.cube/, one line per pick in <set>.pick.jsonl.
+pictures in <set>.cube/, one line per pick in <set>.pick.jsonl, per stack in <set>.stack.jsonl.
 """
 from __future__ import annotations
 
@@ -73,6 +75,11 @@ _FINGER = np.array([(x, y, z, 1000.0) for x, y0, y1, h in (
     for y in np.linspace(y0, y1, 3) for z in np.linspace(-h, h, 5)]) / 1000.0
 # The wrist camera, on the side away from the base: read off a side photo (2026-12-26), to some mm. mm in link5.
 _WRIST_CAMERA = np.array([(x, y, z, 1000.0) for x in (30, 62) for y in (-20, 0, 20) for z in (30, 50, 70)]) / 1000.0
+# STACKED: the top of a stack is CUBE_MM nearer to the camera, so it is seen further out from the point straight below
+# the camera. Both values are rough (2026-12-26): the mouth of the cup is seen 22 px above its bottom, and the lower
+# cube looks out about 6 px from under the upper one at (159, 270). 500 to 1000 mm give 6.5 to 3.3 px there.
+CAMERA_ABOVE_MM, CAMERA_FOOT_PX = 700.0, (300.0, 288.0)
+STRAIGHT_UP_MM = 30.0    # the upper cube is lifted this much before the hand turns away
 MAX_CUP_TILT_DEG = 10.0  # the hand may be tilted this much from the taught above_cup to get to the moved one
 
 
@@ -730,6 +737,42 @@ def plan_pick(poses, taught, clear, start, limits, max_step, cfg, speed=None) ->
     return legs
 
 
+# ---------------------------------------------------------------- one cube on another
+
+def under(cube) -> dict:
+    """The upper cube of a stack, as if it lay on the mat: where the fit has to be asked."""
+    part = CUBE_MM / CAMERA_ABOVE_MM
+    return {**cube, **{k: round(cube[k] + (foot - cube[k]) * part, 2) for k, foot in zip('uv', CAMERA_FOOT_PX)}}
+
+
+def raised(pose, mm) -> dict:
+    """The pose mm higher, the hand turned the same. The sag is taken as unchanged, as in move_above_cup."""
+    old = pose['command'][:sk.ARM_N]
+    x, y, z = arm_ik.fk(old)['tcp_mm']
+    try:
+        found = arm_ik._arm_solutions(x / 1000.0, y / 1000.0, (z + mm) / 1000.0, sum(old[1:4]), old[4])
+    except arm_ik.IKError as exc:
+        raise CubeError(f'쌓인 위 큐브 높이({mm:+.0f} mm)에 닿지 않습니다: {exc}') from None
+    new = min((q for q, _ in found), key=lambda q: max(abs(a - b) for a, b in zip(q, old)))
+    return {**pose, 'command': [*new, pose['command'][-1]],
+            'measured': [*(m + b - a for m, a, b in zip(pose['measured'], old, new)), pose['measured'][-1]]}
+
+
+def plan_upper(poses, taught, clear, start, limits, max_step, cfg, speed=None) -> tuple[dict, list]:
+    """(poses, legs) for the cube on top of the one that poses would take: plan_pick higher up, and straight up first."""
+    poses = {n: raised(poses[n], CUBE_MM + cfg['pick']['stacked_extra_mm']) for n in PHASES}
+    legs = plan_pick(poses, taught, clear, start, limits, max_step, cfg, speed)
+    i = [p.cmd for p in legs].index('lift')
+    lift, held = legs[i], poses['grasp']['measured'][-1]
+    speed = cfg['replay']['speed'] if speed is None else speed
+    cup = cup_of(taught, limits, cfg)
+    up = one_leg('곧게 올리기', lift.start, raised(poses['grasp'], STRAIGHT_UP_MM), lift.start[-1], cup, limits, max_step, cfg, speed)
+    up.expect = tr.expectation(raised(poses['grasp'], STRAIGHT_UP_MM), held, tr.empty_below(held, lift.start[-1]), cfg)
+    on = one_leg('lift', up.target, taught['lift'], lift.target[-1], cup, limits, max_step, cfg, speed)
+    on.expect = lift.expect
+    return poses, [*legs[:i], up, on, *legs[i + 1:]]
+
+
 # ---------------------------------------------------------------- more than one cube
 
 class Mat:
@@ -747,12 +790,12 @@ class Mat:
         return np.clip(np.atleast_2d(xy) @ self.plane[:2] + self.plane[2], *self.range)
 
 
-def beside_mm(legs, poses, other_xy, mat) -> tuple[float, str]:
+def beside_mm(legs, poses, other_xy, mat, high=CUBE_MM, last='above_cup') -> tuple[float, str]:
     """(mm, leg): how close the hand, or the cube in it, comes sideways to another cube while it is not over it.
 
     Everything is in the frame of the commands, as the fit is: other_xy is where the hand would be sent to grasp
     the other cube, mat a Mat. A cube ends CUBE_MM over the mat; the one in the hand starts at the mat. poses None:
-    a leg with nothing in the hand."""
+    a leg with nothing in the hand. high: of what stands there. last: the leg the cube is held to."""
     def points(qs, frame, pts):
         return (arm_ik.model.frames(arm_ik._BASE_T, qs)[:, frame] @ pts.T).transpose(0, 2, 1)[..., :3] * 1000.0
 
@@ -771,9 +814,9 @@ def beside_mm(legs, poses, other_xy, mat) -> tuple[float, str]:
     for i, p in enumerate(legs):
         qs = sk.path_samples(p.start, p.target, 0.02)
         tcp = points(qs, 5, np.array([[*arm_ik.TCP_IN_LINK5, 1.0]]))[:, 0, :2]
-        top = mat(tcp)[:, None] + CUBE_MM + OVER_MM
+        top = mat(tcp)[:, None] + high + OVER_MM
         parts = [(points(qs, 6, _FINGER), 0.0), (points(qs, 7, _FINGER * (1, -1, 1, 1)), 0.0), (points(qs, 5, _WRIST_CAMERA), 0.0)]
-        if held is not None and names.index('grasp') < i <= names.index('above_cup'):
+        if held is not None and names.index('grasp') < i <= names.index(last):
             parts.append((points(qs, 5, held), 0.0))
         a, b = arm_ik._ARM.segments(qs)
         parts.append(((a[:, keep, None] * (1.0 - along) + b[:, keep, None] * along) * 1000.0, radii))
@@ -939,28 +982,31 @@ def run_pick_legs(link, legs, held, cfg, state_dir, set_name, say, ref) -> list[
 
 
 def pick(args, link, store, limits, max_step, cfg, say, out) -> None:
-    if args.count == 1:
+    count = args.stacked or args.count
+    if count == 1:
         return pick_one(args, link, store, limits, max_step, cfg, say, out)
-    out.update(count=args.count, placed=0, picks=[])
+    out.update(count=count, placed=0, picks=[], **({'stacked': True} if args.stacked else {}))
     try:
-        for i in range(args.count):
+        for i in range(count):
             if i:
-                say(f'\n===== 큐브 {i + 1}/{args.count} =====')
+                say(f'\n===== 큐브 {i + 1}/{count} =====')
             out['picks'].append({'cube_no': i + 1, 'ok': False, 'time': time.strftime('%Y-%m-%d %H:%M:%S')})
-            pick_one(args, link, store, limits, max_step, cfg, say, out['picks'][-1], args.count - i)
+            pick_one(args, link, store, limits, max_step, cfg, say, out['picks'][-1],
+                     1 if args.stacked else count - i, bool(args.stacked) and i == 0)
             if args.dry_run:
                 return
             out['picks'][-1]['ok'] = True
             out['placed'] = i + 1
-        say(f'큐브 {args.count}개를 모두 넣었습니다.')
+        say(f'큐브 {count}개를 모두 넣었습니다.')
     except (sk.SkillError, KeyboardInterrupt):
         if not args.dry_run:
-            say(f'큐브 {args.count}개 중 {out["placed"]}개를 넣고(사진으로 확인) 멈춥니다. 재시도하지 않습니다.')
+            say(f'큐브 {count}개 중 {out["placed"]}개를 넣고(사진으로 확인) 멈춥니다. 재시도하지 않습니다.')
         raise
 
 
-def pick_one(args, link, store, limits, max_step, cfg, say, out, left=None) -> None:
-    """One cube into the cup. left: cubes that must lie outside the cup now, None: one cube, the cup is not looked into."""
+def pick_one(args, link, store, limits, max_step, cfg, say, out, left=None, upper=False) -> None:
+    """One cube into the cup. left: cubes that must lie outside the cup now, None: one cube, the cup is not looked into.
+    upper: the one cube seen is a stack of two; its upper cube is taken, and both picks are checked before."""
     spots = usable_spots(store)
     taught = tr.load_poses(args.dir, store.set)
     missing = [n for n in ('lift', 'above_cup', 'release') if n not in taught]
@@ -976,12 +1022,15 @@ def pick_one(args, link, store, limits, max_step, cfg, say, out, left=None) -> N
         measured, ready = sk.preflight(link, cfg), True
     cup, limit = Cup(store, spots, taught), cfg['pick']['cup_moved_px']      # the picture is of the taught place
     if left is not None and cup.ring is None:
-        raise CubeError(f'기준 사진 {cup.name} 에서 컵을 찾지 못해 컵 안의 큐브를 가려낼 수 없습니다. --count 없이 하나씩 하세요')
+        raise CubeError(f'기준 사진 {cup.name} 에서 컵을 찾지 못해 컵 안의 큐브를 가려낼 수 없습니다. --count, --stacked 없이 하나씩 하세요')
     taught = move_above_cup(taught, limits, cfg, say, out)
 
     def several(at):
-        return Several(spots, arm_ik.fk(taught['above_cup']['command'])['tcp_mm'][:2],
-                       lambda poses: plan_pick(poses, taught, store.clear, at, limits, max_step, cfg, args.speed))
+        def plan(poses):
+            if upper:
+                plan_upper(poses, taught, store.clear, at, limits, max_step, cfg, args.speed)
+            return plan_pick(poses, taught, store.clear, at, limits, max_step, cfg, args.speed)
+        return Several(spots, arm_ik.fk(taught['above_cup']['command'])['tcp_mm'][:2], plan)
     start, ref = None, None
     if ready:
         saved = sk.read_saved(args.state_dir, store.set)
@@ -998,10 +1047,11 @@ def pick_one(args, link, store, limits, max_step, cfg, say, out, left=None) -> N
                             cup_of(taught, limits, cfg), limits, max_step, cfg, speed)
             next_ref = sk.limit_creep([first], cfg, ref)
             if cubes is not None:
+                cubes = [under(c) for c in cubes] if upper else cubes
                 them = several(first.target)
                 them.check(cubes, lambda _: None)
                 for c in cubes:
-                    mm, _ = beside_mm([first], None, them.xy((c['u'], c['v'])), them.mat)
+                    mm, _ = beside_mm([first], None, them.xy((c['u'], c['v'])), them.mat, CUBE_MM * (2 if upper else 1))
                     if mm < BESIDE_MM:
                         raise CubeError(f'대기 자세로 비키는 길이 큐브 ({c["u"]:.0f}, {c["v"]:.0f}) 를 낮게 지납니다. 그 큐브를 치우고 하세요')
             if args.dry_run:
@@ -1022,18 +1072,26 @@ def pick_one(args, link, store, limits, max_step, cfg, say, out, left=None) -> N
         if before is None:
             raise CubeError('사진에서 컵을 찾지 못했습니다. 여러 개를 넣을 때는 컵이 제자리에 보여야 합니다')
         them = several(start)
-        order = them.check(expect_cubes(image, cup, left), say)
+        cubes = expect_cubes(image, cup, left)
+        if upper:
+            out['seen'], cubes = cubes[0], [under(cubes[0])]
+            say(f'  쌓인 더미: 사진 ({out["seen"]["u"]:.0f}, {out["seen"]["v"]:.0f}), 높이를 감안한 매트 자리 ({cubes[0]["u"]:.0f}, {cubes[0]["v"]:.0f})')
+        order = them.check(cubes, say)
         out['cube'] = order[0]
         for i, c in enumerate(order[:-1]):
             mm, leg = min(them.close(c, o) for o in order[i + 1:])
             say(f'  ({c["u"]:.0f}, {c["v"]:.0f}) 을 집을 때 남은 큐브와 가장 가까운 거리: ' + ('낮게 지나지 않음' if math.isinf(mm) else f'{mm:.0f} mm({leg})'))
             if i == 0:
                 out['beside_mm'] = None if math.isinf(mm) else round(mm, 1)
-    for cube in [out['cube']] if left is None or not args.dry_run else order:
+    todo = [out['cube']] if left is None or not args.dry_run else order * 2 if upper else order
+    for i, cube in enumerate(todo):
         poses = locate(cube, spots, say)
-        legs = plan_pick(poses, taught, store.clear, start, limits, max_step, cfg, args.speed)
+        if upper and i == 0:
+            poses, legs = plan_upper(poses, taught, store.clear, start, limits, max_step, cfg, args.speed)
+        else:
+            legs = plan_pick(poses, taught, store.clear, start, limits, max_step, cfg, args.speed)
         sk.limit_creep(legs, cfg, ref)
-        if cube is out['cube']:
+        if i == 0:
             out['legs'] = [tr.leg_summary(p) for p in legs]
         if args.dry_run:
             for p in legs:
@@ -1062,8 +1120,339 @@ def pick_one(args, link, store, limits, max_step, cfg, say, out, left=None) -> N
         if math.hypot(*after) > limit:
             say(f'  다음 집기 전에 컵을 사진 기준 {cup.way(-after[0], -after[1])} 옮기세요')
     if left is not None and image is not None:
-        expect_cubes(image, cup, left - 1, after=True)          # more: this one did not get into the cup
+        rest = expect_cubes(image, cup, 1 if upper else left - 1, after=True)       # more: this one did not get into the cup
+        if upper:
+            out['lower_moved_mm'] = round(float(np.hypot(*(them.xy((rest[0]['u'], rest[0]['v'])) - them.xy((cube['u'], cube['v']))))), 1)
+            say(f'  아래 큐브: ({rest[0]["u"]:.0f}, {rest[0]["v"]:.0f}). 어림한 처음 자리와 {out["lower_moved_mm"]:.0f} mm 차이(어림 오차 2 mm쯤 포함)')
     say('끝. 팔은 대기 자세에서 힘을 준 채 멈춰 있습니다.' + (' 큐브를 다시 놓고 ./omx cube pick' if left is None else ''))
+
+
+# ---------------------------------------------------------------- one cube on the other
+
+SAME_WAY_DEG = 8.0       # the upper cube may be turned this much from the lower one before joint 5 is used
+# Going up the arm hangs lower than on the way down (picks of 2026-12-26, lift: joint2 0.05, joint3 0.05 rad in all).
+# Only for judging the arrival there; the command is not raised for it.
+RISE_LAG = np.array([0.0, 0.015, 0.025, 0.0, 0.0])
+CAMERA_MM = (500.0, 1000.0)  # height of the camera over the mat: not measured (see CAMERA_ABOVE_MM)
+STACK_PX = 18.0          # after a stack the one cube seen lies this close to where the lower one was (parallax 3 to 10)
+
+
+def hand_yaw(q) -> float:
+    """Direction of the finger axis on the mat, degrees modulo 90 (that of a cube between the fingers)."""
+    x, y, _ = arm_ik.fk(q)['finger_axis']
+    return math.degrees(math.atan2(y, x))
+
+
+class Stack:
+    """The legs that put cube a on cube b.
+
+    Goals are MEASURED joints (encoders), not commands as in pick: when the fingers were closed on the mat the arm
+    hung 10 to 17 mm below its command, in the air on the way down only 3 to 7. The command is the goal less the
+    sag beside a cube, and for the last mm less the sag read just above b (hover). The hand keeps the pitch and
+    joint 5 it had when it closed on a, so a stays level."""
+
+    def __init__(self, a, b, spots, cup, clear, limits, max_step, cfg, speed=None):
+        self.a, self.b, self.cup, self.clear = a, b, cup, clear
+        self.limits, self.max_step, self.cfg, self.own = limits, max_step, cfg, cfg['stack']
+        self.speed = cfg['replay']['speed'] if speed is None else speed
+        self.slow = min(self.speed, self.own['speed'])
+        self.fit = Fit(spots, choose_fit(spots)[0])
+        self.mat = Mat(spots)
+        self.uv = [(c['u'], c['v']) for c in (a, b)]
+        self.poses, there = (locate(c, spots, lambda _: None) for c in (a, b))
+        self.at_a, self.at_b = (np.array(p['grasp']['measured'][:sk.ARM_N]) for p in (self.poses, there))
+        self.sag = [basis(uv)[0] @ self.fit.phase['at_cube']['sag'] for uv in self.uv]
+        self.shut = tr.replay_command(self.poses['grasp']['command'], limits)[-1]
+        self.held = self.poses['grasp']['measured'][-1]
+        # How the lower cube lies against the hand that would grasp it, from the picture to the base frame.
+        off, per_px = math.radians(turn(b['angle'], mean_turn([s['cube']['angle'] for s in spots]))), self.fit.phase['grasp']['xy'][1:3]
+        x, y = np.array([math.cos(off), math.sin(off)]) @ per_px
+        self.b_yaw = hand_yaw(self.at_b) + math.degrees(math.atan2(y, x) - math.atan2(per_px[0][1], per_px[0][0]))
+        self.expected = self.expected_mm(spots)
+
+    def expected_mm(self, spots) -> dict:
+        """Standard error on b, along the fingers' axis and across it, from what is left over at the taught spots.
+
+        The fingers centre a, so along their axis only the map at b counts. Across it a stays where it was in the
+        hand: the map at b against that at a. worst: the largest error with a spot left out."""
+        line = basis([(s['cube']['u'], s['cube']['v']) for s in spots])
+        hands = np.array([arm_ik.fk(s['grasp']['measured'])['tcp_mm'] for s in spots])
+        hat = line @ np.linalg.pinv(line)
+        left = hands - hat @ hands
+        yaw = math.radians(hand_yaw(self.at_b))
+        axes = np.array([[math.cos(yaw), math.sin(yaw), 0], [-math.sin(yaw), math.cos(yaw), 0], [0, 0, 1]])
+        sd = np.sqrt(((left @ axes.T) ** 2).sum(axis=0) / (len(spots) - line.shape[1]))
+        inv, (a, b) = np.linalg.inv(line.T @ line), (basis(uv)[0] for uv in self.uv)
+        along, across = sd[0] * math.sqrt(b @ inv @ b), sd[1] * math.sqrt((b - a) @ inv @ (b - a))
+        out = left / (1.0 - np.diag(hat))[:, None]
+        return {'mm': round(math.hypot(along, across), 1), 'along_mm': round(along, 1), 'across_mm': round(across, 1),
+                'height_mm': round(sd[2] * math.sqrt((b - a) @ inv @ (b - a)), 1),
+                'worst_mm': round(float(np.hypot(*out[:, :2].T).max()), 1)}
+
+    def pose(self, xyz, pitch, roll, near, sag) -> dict:
+        try:
+            found = arm_ik._arm_solutions(*(np.asarray(xyz) / 1000.0), pitch, roll)
+        except arm_ik.IKError as exc:
+            raise CubeError(str(exc)) from None
+        q = min((np.array(q) for q, _ in found), key=lambda q: np.abs(q - near).max())
+        return {'command': [*(q - sag), self.shut], 'measured': [*q, self.held]}
+
+    def over_b(self, held, up, sag) -> dict:
+        """The hand with the bottom of a `up` mm over the top of b. held: the measured joints that hold a on the mat."""
+        d = np.subtract(arm_ik.fk(held)['tcp_mm'], arm_ik.fk(self.at_a)['tcp_mm'])
+        yaw = math.radians(hand_yaw(self.at_a))
+        axis = np.array([math.cos(yaw), math.sin(yaw), 0.0])
+        d -= axis * (d @ axis)          # the fingers take the cube along on their axis, not across it
+        goal, pitch, roll = np.array(arm_ik.fk(self.at_b)['tcp_mm']) + d + (0, 0, CUBE_MM + up), sum(held[1:4]), held[4]
+        near = np.array([self.at_b[0], *held[1:]])
+        q = self.pose(goal, pitch, roll, near, sag)
+        self.turned = turn(hand_yaw(q['measured']), self.b_yaw)
+        if abs(self.turned) > SAME_WAY_DEG:
+            roll += math.radians(self.turned - math.copysign(SAME_WAY_DEG, self.turned))        # the hand points down: joint 5 turns it back
+            q = self.pose(goal, pitch, roll, near, sag)
+            self.turned = turn(hand_yaw(q['measured']), self.b_yaw)
+        return q
+
+    @staticmethod
+    def rising(pose) -> dict:
+        return {**pose, 'measured': [*(np.array(pose['measured'][:sk.ARM_N]) + RISE_LAG), pose['measured'][-1]]}
+
+    def line(self, label, at, make, ups, speed, gripper=None):
+        """Legs through make(up) for every height of ups: short ones, so that the hand goes straight."""
+        legs = []
+        for i, up in enumerate(ups):
+            name = label if i == len(ups) - 1 else f'{label} {i + 1}'
+            legs.append(self.leg(name, legs[-1].target if legs else at, make(up), self.shut if gripper is None else gripper, speed))
+        return legs
+
+    def leg(self, label, at, pose, gripper, speed, judged=None, cfg=None):
+        return one_leg(label, at, pose, gripper, self.cup, self.limits, self.max_step, cfg or self.cfg, speed, judged)
+
+    def ups(self, a, b):
+        n = max(1, math.ceil(abs(b - a) / self.own['step_mm'] - 1e-9))
+        return [a + (b - a) * (i + 1) / n for i in range(n)]
+
+    def take(self, start) -> list:
+        """To a and closed on it, as pick does."""
+        # plan_replay looks for the cup by a pose; the cup checks are made here instead, with or without a cup.
+        legs = tr.plan_replay(self.poses, start, self.limits, self.max_step, self.cfg, self.speed, last='grasp')
+        for p in legs:
+            if self.cup is not None:
+                samples = sk.path_samples(p.start, p.target, self.cfg['move']['path_step_rad'])
+                if tr.cup_low(samples, self.cup[0], self.cfg['replay']['cup_radius_mm']).min() < self.cup[1]:
+                    raise sk.SkillError('path', f'{p.cmd}: 컵 자리 위를 낮게 지나 컵을 칠 수 있습니다')
+        return legs
+
+    def carry(self, at, held) -> list:
+        """Straight up, over b, straight down to just above it."""
+        xyz, high = np.array(arm_ik.fk(held)['tcp_mm']), self.own['carry_mm']
+        legs = self.line('들기', at, lambda up: self.rising(self.pose(xyz + (0, 0, up), sum(held[1:4]), held[4], np.array(held), self.sag[0])),
+                         self.ups(0.0, CUBE_MM + high), self.speed)
+        legs.append(self.leg('받칠 큐브 위', legs[-1].target, self.rising(self.over_b(held, high, self.sag[1])), self.shut, self.speed))
+        hover = self.own['clearance_mm'] + self.own['hover_mm']
+        return legs + self.line('내리기', legs[-1].target, lambda up: self.over_b(held, up, self.sag[1]), self.ups(high, hover), self.slow)
+
+    def put(self, at, held, sag) -> list:
+        """The last mm, let go, straight up, back to the clear pose. sag: measured less command just above b."""
+        low, high = self.own['clearance_mm'], self.own['carry_mm']
+        legs = self.line('놓는 자리', at, lambda up: self.over_b(held, up, sag), [low], self.slow)
+        opened = self.held + self.cfg['pick']['open_by_rad']
+        near = {**self.cfg, 'arrive': {**self.cfg['arrive'], 'gripper_tolerance_rad':
+                                       min(self.cfg['arrive']['gripper_tolerance_rad'], self.cfg['pick']['open_by_rad'] / 2)}}
+        legs.append(self.leg('release', legs[-1].target, self.over_b(held, low, sag), opened, self.slow, opened, near))
+        legs += self.line('올라오기', legs[-1].target, lambda up: self.rising(self.over_b(held, up, sag)), self.ups(low, CUBE_MM + high), self.slow, opened)
+        legs.append(self.leg('대기 자세(돌아오기)', legs[-1].target, self.clear, opened, self.speed))
+        wide = tr.replay_command(self.clear['command'], self.limits)[-1]
+        if wide > opened:
+            legs.append(self.leg('집게 벌리기', legs[-1].target, self.clear, wide, self.speed))
+        return legs
+
+    def room(self, legs, poses, last='grasp', high=CUBE_MM):
+        """Refuses legs on which the hand, or a in it, comes close to b (or to the two on each other) on its side."""
+        other = basis(self.uv[1], self.fit.quadratic)[0] @ self.fit.phase['grasp']['xy']
+        mm, name = beside_mm(legs, poses, other, self.mat, high, last)
+        if mm < BESIDE_MM:
+            raise CubeError(f'{name} 에서 받칠 큐브와 {mm:.0f} mm 까지 가까워집니다(필요 {BESIDE_MM:.0f} mm)', {'near_mm': round(mm, 1)})
+        return mm
+
+    def check(self, start) -> list:
+        """All legs with the poses expected, checked. The later ones are made again from what is measured."""
+        take = self.take(start)
+        self.near = self.room(take, None)
+        held = self.at_a
+        carry = self.carry(take[-1].target, held)
+        self.check_carry(take[-1], carry, held)
+        put = self.put(carry[-1].target, held, self.sag[1])
+        self.check_put(put)
+        return take + carry + put
+
+    def check_carry(self, grasp, carry, held):
+        over = [p.cmd for p in carry].index('받칠 큐브 위') + 1
+        self.near = min(self.near, self.room([grasp, *carry[:over]], {'grasp': {'command': [*(np.array(held[:sk.ARM_N]) - self.sag[0]), self.shut]}},
+                                             '받칠 큐브 위'))
+
+    def check_put(self, put):
+        self.room([p for p in put if p.cmd in ('대기 자세(돌아오기)', '집게 벌리기')], None, high=2 * CUBE_MM)
+
+
+def choose_stack(cubes, start, make, say) -> tuple['Stack', list]:
+    """(Stack, legs) of the better way round: both are planned, the one with the smaller expected error is taken."""
+    good, why = [], []
+    for a, b in (cubes, cubes[::-1]):
+        words = f'({a["u"]:.0f}, {a["v"]:.0f}) 을 ({b["u"]:.0f}, {b["v"]:.0f}) 위에'
+        try:
+            s = make(a, b)
+            good.append((s, s.check(start)))
+            say(f'  {words}: 통과, 예상 어긋남 {s.expected["mm"]:.1f} mm(표준오차), 옆 여유 '
+                + ('충분' if math.isinf(s.near) else f'{s.near:.0f} mm'))
+        except sk.SkillError as exc:
+            why.append(f'{words}: {exc.detail}')
+            say(f'  {why[-1]}')
+    if not good:
+        raise CubeError('두 방향 모두 안전하지 않습니다. ' + '; '.join(why) + '. 파란 선 안에서 두 큐브를 팔에서 멀어지는 방향(사진의 위아래)으로 가운데끼리 5 cm 떼어 놓으세요')
+    return min(good, key=lambda g: g[0].expected['mm'])
+
+
+def stacked(image, b, cup) -> dict:
+    """What the picture says after a stack. CubeError when it does not show one cube where b was."""
+    cubes = cup.outside(image, find_cubes(image)) if cup.shift(image) else find_cubes(image)
+    where = ', '.join(f'({c["u"]:.0f}, {c["v"]:.0f})' for c in cubes) or '없음'
+    if len(cubes) != 1:
+        raise CubeError(f'사진에 큐브가 하나로 보여야 하는데 {len(cubes)}개입니다: {where}. '
+                        + ('위 큐브가 떨어진 것 같습니다' if cubes else '쌓였는지 눈으로 보세요'))
+    c = cubes[0]
+    moved = np.array([c['u'] - b['u'], c['v'] - b['v']])
+    if math.hypot(*moved) > STACK_PX:
+        raise CubeError(f'큐브가 받칠 큐브 자리가 아닌 {where} 에 보입니다. 쌓이지 않은 것 같습니다')
+    # The upper cube is CUBE_MM nearer to the camera: seen further out from the point below it.
+    away = np.subtract((b['u'], b['v']), CAMERA_FOOT_PX)
+    off = [moved - away * CUBE_MM / (h - 2 * CUBE_MM) for h in CAMERA_MM]
+    mm = [float(math.hypot(*o)) * CUBE_MM / b['side'] for o in off]
+    return {'seen': {k: c[k] for k in ('u', 'v', 'angle', 'side')}, 'moved_px': [round(float(m), 1) for m in moved],
+            'off_px': [[round(float(v), 1) for v in o] for o in off], 'off_mm_rough': [round(min(mm), 1), round(max(mm), 1)]}
+
+
+def stack(args, link, store, limits, max_step, cfg, say, out) -> None:
+    """One of the two cubes on the mat onto the other. The first failure stops it."""
+    spots, taught = usable_spots(store), tr.load_poses(args.dir, store.set)
+    if 'above_cup' not in taught or store.clear is None:
+        raise sk.SkillError('not_taught', 'above_cup(./omx teach) 과 대기 자세(./omx cube teach 1)가 필요합니다')
+    speed = cfg['replay']['speed'] if args.speed is None else args.speed
+    if args.dry_run:
+        measured = sk.wait_inputs(link, cfg)
+        ready = sk.gate_problem(link.gate_state()) is None
+    else:
+        measured, ready = sk.preflight(link, cfg), True
+    ring, limit = Cup(store, spots, taught), cfg['pick']['cup_moved_px']
+    at_cup = cup_of(move_above_cup(taught, limits, cfg, lambda _: None, {}), limits, cfg)
+
+    def two(image) -> tuple[list[dict], object]:
+        """The two cubes and the cup to keep clear of, None without one in the picture."""
+        check_camera(store, image, say)
+        seen = ring.check(image, limit, say, last=False) is not None
+        cubes = ring.outside(image, find_cubes(image)) if seen else find_cubes(image)
+        if len(cubes) != 2:
+            where = ', '.join(f'({c["u"]:.0f}, {c["v"]:.0f})' for c in cubes) or '없음'
+            raise CubeError(f'매트에 큐브가 2개 있어야 하는데 {len(cubes)}개 보입니다: {where}. 팔이나 손이 가리지 않는지 보세요')
+        return cubes, at_cup if seen else None
+
+    def maker(cup):
+        return lambda a, b: Stack(a, b, spots, cup, store.clear, limits, max_step, cfg, args.speed)
+    start, ref = tr.replay_command(store.clear['command'], limits), None
+    if ready:
+        saved = sk.read_saved(args.state_dir, store.set)
+        start, arm_from = sk.choose_start(measured, saved, cfg['arrive']['tolerance_rad'] / 2, tr.START_FROM_COMMAND_RAD)
+        start, gripper_from = sk.keep_gripper(start, measured, saved, cfg['arrive']['gripper_tolerance_rad'])
+        ref = sk.saved_overlap_ref(saved, arm_from, gripper_from)
+        if max(abs(a - b) for a, b in zip(measured[:sk.ARM_N], store.clear['measured'])) > AT_CLEAR_RAD:
+            cubes, _ = two(photo(link, args.camera))        # before anything moves
+            # The arm may hide the cup here: this leg keeps clear of its taught place anyway.
+            first = one_leg('대기 자세', start, store.clear, sk.kept_gripper(start, limits, cfg), at_cup, limits, max_step, cfg, speed)
+            next_ref = sk.limit_creep([first], cfg, ref)
+            choose_stack(cubes, first.target, maker(at_cup), lambda _: None)
+            mat, fit = Mat(spots), Fit(spots, choose_fit(spots)[0])
+            for c in cubes:
+                if beside_mm([first], None, basis((c['u'], c['v']), fit.quadratic)[0] @ fit.phase['grasp']['xy'], mat)[0] < BESIDE_MM:
+                    raise CubeError(f'대기 자세로 비키는 길이 큐브 ({c["u"]:.0f}, {c["v"]:.0f}) 를 낮게 지납니다. 그 큐브를 치우고 하세요')
+            if args.dry_run:
+                say(f'  통과: 대기 자세로 먼저 비킴 {first.duration:.1f} s')
+            else:
+                tr.run_legs(link, [first], cfg, args.state_dir, store.set, say, ref)
+            start, ref = first.target, next_ref
+    image = photo(link, args.camera)
+    name = f'stack_{time.strftime("%Y%m%d-%H%M%S")}.jpg'
+    out['picture'] = store.picture(name, draw(image, find_cubes(image), hull_of(spots)))
+    say(f'  사진: taught/{store.set}.cube/{name}')
+    cubes, cup = two(image)
+    out['cup_seen'] = cup is not None
+    if cup is None:
+        say('  주의: 사진에 컵이 없어 컵과 부딪히는 검사를 하지 않습니다. 실제로 컵이 있으면 치우세요.')
+    s, legs = choose_stack(cubes, start, maker(cup), say)
+    sk.limit_creep(legs, cfg, ref)
+    out.update(a=s.a, b=s.b, expected=s.expected, turned_deg=round(s.turned, 1), beside_mm=None if math.isinf(s.near) else round(s.near, 1),
+               legs=[tr.leg_summary(p) for p in legs])
+    say(f'  집을 큐브 ({s.a["u"]:.0f}, {s.a["v"]:.0f}) → 받칠 큐브 ({s.b["u"]:.0f}, {s.b["v"]:.0f}). 예상 어긋남 {s.expected["mm"]:.1f} mm'
+        f'(표준오차, 큐브 반 폭 {CUBE_MM / 2:.1f}), 높이 {s.expected["height_mm"]:.1f} mm, 두 큐브 방향 차이 {s.turned:+.0f}°')
+    if args.dry_run:
+        for p in legs:
+            say(f'  통과: {p.cmd:<18} {p.duration:5.1f} s, 손가락 최저 {p.path["min_finger_mm"]:.0f} mm(모델)')
+        say('검사 통과. 아무것도 보내지 않았습니다.' + ('' if ready else ' 리더 없이 켠 상태가 아니라 대기 자세부터 검사했습니다.'))
+        return
+    out['done'] = done = []
+
+    def go(part):
+        """Run legs; the cube must still be between the fingers at the end when they were shut."""
+        nonlocal ref
+        next_ref = sk.limit_creep(part, cfg, ref)
+        try:
+            done.extend(tr.run_legs(link, part, cfg, args.state_dir, store.set, say, ref))
+        except sk.SkillError as exc:
+            exc.extra['done'] = done + exc.extra.get('done', [])
+            raise
+        ref = next_ref
+        q = done[-1]['final_q']
+        if part[-1].target[-1] == s.shut and q[-1] < tr.empty_below(s.held, s.shut):
+            raise CubeError('집게가 비어 있습니다. 큐브를 쥐지 못했거나 놓쳤습니다', {'failed_step': part[-1].cmd, 'done': done})
+        return np.array(q[:sk.ARM_N])
+
+    def again(plan):
+        """A later part made from what was measured. A refusal leaves the arm holding the cube where it is."""
+        try:
+            return plan()
+        except sk.SkillError as exc:
+            exc.extra.update(failed_step=done[-1]['step'], done=done)
+            raise
+    n = [p.cmd for p in legs].index('grasp') + 1
+    held = go(legs[:n])
+
+    def carry_again():
+        part = s.carry(legs[n - 1].target, held)
+        s.check_carry(legs[n - 1], part, held)
+        return part
+    carry = again(carry_again)
+    lift = [p.cmd for p in carry].index('들기') + 1
+    go(carry[:lift])
+    hover = go(carry[lift:])
+    sag = hover - np.array(carry[-1].target[:sk.ARM_N])
+
+    def put_again():
+        part = s.put(carry[-1].target, held, sag)
+        s.check_put(part)
+        return part
+    put = again(put_again)
+    go(put)
+    low = next(d for d in done if d['step'] == '놓는 자리')
+    goal = s.over_b(held, cfg['stack']['clearance_mm'], sag)['measured']
+    miss = np.subtract(arm_ik.fk(low['final_q'])['tcp_mm'], arm_ik.fk(goal)['tcp_mm'])
+    out.update(hover_sag_rad=sk._r(sag), put_miss_mm=[round(float(v), 1) for v in miss])
+    say(f'  놓은 자리와 목표의 차이(관절 값) x {miss[0]:+.1f}, y {miss[1]:+.1f}, z {miss[2]:+.1f} mm' + (
+        '. 목표보다 높이 멈춘 것은 아래 큐브에 먼저 닿았다는 뜻일 수 있습니다' if miss[2] > 2.0 else ''))
+    image = photo(link, args.camera)
+    store.picture(name.replace('.jpg', '_after.jpg'), image)
+    out['after'] = after = stacked(image, s.b, ring)
+    say(f'  사진: 받칠 큐브 자리에 하나로 보입니다. 어긋남 약 {after["off_mm_rough"][0]:.0f}~{after["off_mm_rough"][1]:.0f} mm'
+        '(어림. 카메라 높이를 몰라 시차를 범위로 뺌). 쌓였는지 눈으로도 보고 자로 재세요.')
+    say('끝. 팔은 대기 자세에서 힘을 준 채 멈춰 있습니다.')
 
 
 def records(out) -> list[dict]:
@@ -1071,7 +1460,7 @@ def records(out) -> list[dict]:
     if not out.get('picks'):
         return [out]
     whole = {k: v for k, v in out.items() if k != 'picks'}
-    done = {k: whole[k] for k in ('cmd', 'set', 'count') if k in whole}
+    done = {k: whole[k] for k in ('cmd', 'set', 'count', 'stacked') if k in whole}
     *before, last = out['picks']
     return [{**done, **p} for p in before] + [{**whole, **last, 'ok': out['ok']}]
 
@@ -1082,7 +1471,7 @@ def parse_args(argv):
     p = argparse.ArgumentParser(prog='./omx cube')
     sub = p.add_subparsers(dest='cmd', required=True)
     tmp = os.path.join(tempfile.gettempdir(), 'omx')
-    for name in ('teach', 'fit', 'pick'):
+    for name in ('teach', 'fit', 'pick', 'stack'):
         s = sub.add_parser(name)
         s.add_argument('--set', help='configs/sets.yaml 의 세트 이름(기본: 하나뿐인 세트)')
         s.add_argument('--config')
@@ -1095,11 +1484,17 @@ def parse_args(argv):
             s.add_argument('spot', nargs='?', type=int, help='이 자리만 (다시) 가르친다')
             s.add_argument('--spots', type=int, default=SPOTS, help=f'가르칠 자리 수(기본 {SPOTS})')
             s.add_argument('--delete', metavar='N', help='자리 하나를 지운다. all = 전부(카메라가 움직였을 때)')
-        elif name == 'pick':
+        elif name in ('pick', 'stack'):
             s.add_argument('--dry-run', action='store_true', help='사진과 계산, 검사만 하고 보내지 않는다')
             s.add_argument('--speed', type=float, help='팔 관절 속도 rad/s (기본 replay.speed)')
-            s.add_argument('--count', type=int, default=1, choices=range(1, MAX_COUNT + 1), help='차례로 넣을 큐브 수(기본 1)')
+        if name == 'pick':
+            s.add_argument('--count', type=int, choices=range(1, MAX_COUNT + 1), help='차례로 넣을 큐브 수(기본 1)')
+            s.add_argument('--stacked', type=int, choices=(2,), help='위로 쌓인 큐브 두 개를 위부터 넣는다(--count 와 함께 쓰지 않는다)')
     args = p.parse_args(argv)
+    if args.cmd == 'pick':
+        if args.stacked and args.count is not None:
+            p.error('--stacked 와 --count 는 함께 쓰지 않습니다')
+        args.count = args.count or 1
     if args.cmd == 'teach' and args.spot is not None and args.spot < 1:
         p.error('자리 번호는 1부터입니다')
     return args
@@ -1118,7 +1513,7 @@ def run(argv, term, link_factory=make_link) -> tuple[int, dict]:
     args = parse_args(argv)
     out: dict = {'cmd': args.cmd, 'ok': False, 'time': time.strftime('%Y-%m-%d %H:%M:%S')}
     link = None
-    moving = args.cmd == 'pick' and not args.dry_run
+    moving = args.cmd in ('pick', 'stack') and not args.dry_run
     try:
         set_name, cameras = sk.set_cameras(args.set, args.sets_file)
         out['set'] = set_name
@@ -1144,6 +1539,8 @@ def run(argv, term, link_factory=make_link) -> tuple[int, dict]:
             link = link_factory(set_name, moving, args.camera)
             if args.cmd == 'pick':
                 pick(args, link, store, limits, max_step, cfg, term.say, out)
+            elif args.cmd == 'stack':
+                stack(args, link, store, limits, max_step, cfg, term.say, out)
             elif not teach(args, link, term, store, limits, max_step, cfg):
                 return sk.EXIT_REFUSED, out
         out['ok'] = True
@@ -1154,7 +1551,7 @@ def run(argv, term, link_factory=make_link) -> tuple[int, dict]:
         term.say(f'멈춤: {exc}')
         if 'failed_step' in exc.extra:
             term.say(f'  {exc.extra["failed_step"]} 에서 멈췄고 더 보내지 않습니다. 팔은 그 자리에 힘을 준 채 있습니다. '
-                     '다시 하려면 큐브를 놓고 ./omx cube pick, 끄려면 손으로 받치고 ./omx stop')
+                     f'다시 하려면 큐브를 놓고 ./omx cube {args.cmd}, 끄려면 손으로 받치고 ./omx stop')
         elif moving:
             term.say('  더 보내지 않습니다. 팔은 지금 자리에 힘을 준 채 있습니다.')
         return exc.exit_code, out
@@ -1179,10 +1576,10 @@ def main(argv=None) -> int:
     os.dup2(2, 1)
     code, out = run(argv, term)
     out['exit'] = code
-    if args.cmd == 'pick' and not args.dry_run:
+    if args.cmd in ('pick', 'stack') and not args.dry_run:
         try:
             os.makedirs(args.dir, exist_ok=True)
-            with open(os.path.join(args.dir, f'{out.get("set", "unknown")}.pick.jsonl'), 'a', encoding='utf-8') as f:
+            with open(os.path.join(args.dir, f'{out.get("set", "unknown")}.{args.cmd}.jsonl'), 'a', encoding='utf-8') as f:
                 f.writelines(json.dumps(line, ensure_ascii=False) + '\n' for line in records(out))
         except OSError as exc:
             term.say(f'기록을 쓰지 못했습니다: {exc}')

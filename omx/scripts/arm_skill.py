@@ -218,6 +218,7 @@ def load_config(set_name: str | None = None, path: str | None = None) -> dict[st
     cfg['correct'] = _correct_config(data['correct'])
     cfg['start_overlap'] = _start_overlap_config(data['start_overlap'])
     cfg['pick'] = _pick_config(data['pick'])
+    cfg['stack'] = _stack_config(data['stack'])
     if cfg['box']['z_mm'][0] < 0.0:
         raise SkillError('config', 'box.z_mm 최소는 작업대 면(0) 이상이어야 합니다')
     if not cfg['gripper']['close'] < cfg['gripper']['open']:
@@ -225,8 +226,9 @@ def load_config(set_name: str | None = None, path: str | None = None) -> dict[st
     return cfg
 
 
-_OTHER = ('park', 'correct', 'start_overlap', 'pick')
+_OTHER = ('park', 'correct', 'start_overlap', 'pick', 'stack')
 MAX_START_SLACK_MM = 1.0   # upper bound of start_overlap.slack_mm: the model may be off by this, no more
+MAX_STACKED_EXTRA_MM = 5.0  # longest pick.stacked_extra_mm: higher, the fingers hold too little of the cube
 MAX_CUP_OFFSET_MM = 30.0   # longest pick.above_cup_offset_mm
 _PARK_KEYS = ('q_rad', 'close_gripper', 'lift_mm', 'floor_mm', 'max_self_overlap_mm', 'tolerance_rad')
 _CORRECT_KEYS = ('enabled', 'threshold_mm', 'max_rounds', 'max_step_mm', 'settle_s')
@@ -267,7 +269,7 @@ def _start_overlap_config(entry) -> dict[str, float]:
 
 
 def _pick_config(entry) -> dict[str, Any]:
-    _keys(entry, 'pick', ('release', 'open_by_rad', 'cup_moved_px', 'above_cup_offset_mm'))
+    _keys(entry, 'pick', ('release', 'open_by_rad', 'cup_moved_px', 'above_cup_offset_mm', 'stacked_extra_mm'))
     if entry['release'] not in ('in_place', 'taught'):
         raise SkillError('config', f'pick.release 는 in_place 또는 taught 입니다: {entry["release"]!r}')
     offset = entry['above_cup_offset_mm']
@@ -278,8 +280,22 @@ def _pick_config(entry) -> dict[str, Any]:
     if offset[2] < 0.0 or math.hypot(*offset) > MAX_CUP_OFFSET_MM:
         raise SkillError('config', f'pick.above_cup_offset_mm 는 z 0 이상, 전체 {MAX_CUP_OFFSET_MM:g} mm 이하입니다: {offset}. '
                                    '더 옮기려면 above_cup 을 다시 가르치세요')
-    return {'above_cup_offset_mm': offset, 'release': entry['release'], 'open_by_rad': _num(entry['open_by_rad'], 'pick.open_by_rad'),
+    extra = _num(entry['stacked_extra_mm'], 'pick.stacked_extra_mm', positive=False)
+    if not 0.0 <= extra <= MAX_STACKED_EXTRA_MM:
+        raise SkillError('config', f'pick.stacked_extra_mm 는 0~{MAX_STACKED_EXTRA_MM:g} 입니다: {extra:g}')
+    return {'stacked_extra_mm': extra, 'above_cup_offset_mm': offset, 'release': entry['release'], 'open_by_rad': _num(entry['open_by_rad'], 'pick.open_by_rad'),
             'cup_moved_px': _num(entry['cup_moved_px'], 'pick.cup_moved_px')}
+
+
+def _stack_config(entry) -> dict[str, float]:
+    keys = ('clearance_mm', 'hover_mm', 'carry_mm', 'step_mm', 'speed')
+    _keys(entry, 'stack', keys)
+    out = {k: _num(entry[k], f'stack.{k}') for k in keys}
+    if out['clearance_mm'] > 5.0:
+        raise SkillError('config', f'stack.clearance_mm 는 5 이하입니다: {out["clearance_mm"]:g}')
+    if out['carry_mm'] <= out['clearance_mm'] + out['hover_mm']:
+        raise SkillError('config', 'stack.carry_mm 는 clearance_mm + hover_mm 보다 커야 합니다')
+    return out
 
 
 def _correct_config(entry) -> dict[str, Any]:

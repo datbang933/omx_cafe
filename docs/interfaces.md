@@ -2,6 +2,29 @@
 
 다른 파트(전체 통제, 두산 E0509, Pinky Pro)와 맞출 것. 정하지 않은 것은 "미정"과 함께 누구와 정할지 적는다.
 
+## CafeOS와 주고받는 것 (공용 저장소 cafe_interfaces v0.2 초안, 2026-12-26 확인)
+
+출처: https://github.com/cafeOS-robotics/cafe_interfaces (`ea05274`). 형식은 그 저장소에서만 고치고 여기에는 OMX가 쓰는 것만 적는다. 내용은 모두 JSON 문자열.
+
+| 이름 | 종류 | OMX가 하는 일 |
+|---|---|---|
+| `/cafe/omx/task` (`cafe_interfaces/action/JsonTask`) | 액션 서버 | `ADD`(얼음 넣기), `CLEAR`(컵에서 비켜나기), `BRING`, `DECORATE` |
+| `/cafe/request` (같은 형식) | 액션 클라이언트 | 로봇팔에 컵 요청 `BRING CUP LOC-ASSIST-01` |
+| `/cafe/omx/status` (`std_msgs/String`) | 발행, 1초마다와 바뀔 때 | `IDLE` / `BUSY` / `ERROR` |
+
+흐름: CafeOS `ADD` → OMX가 컵 요청 → 컵 도착 → 얼음 넣기 → 결과 `{"success": true, "used": [{"material": "MAT-010", "qty": 60, "unit": "g"}]}` → 나중에 `CLEAR` → 비켜난 뒤 완료.
+
+**정해야 할 것**
+
+| 항목 | 지금 | 누구와 |
+|---|---|---|
+| 얼음 양 | 레시피는 한 잔 100 g(딸기라떼 80 g), 우리는 큐브 2개 = **60 g**. 가짜 CafeOS는 ±10%를 벗어나면 멈춘다. 레시피를 60 g으로 바꾸자고 제안 | CafeOS, 레시피 담당 |
+| 얼음 적게(0.5배) | 60 g이면 큐브 1개(30 g)로 맞는다. 100 g이면 50 g이라 안 맞는다 | 같음 |
+| 컵 놓는 자리 `LOC-ASSIST-01` | OMX가 가르친 컵 자리에서 **약 7 mm 안**이어야 한다. 실제 좌표와 받침 유무 미정 | 로봇팔(두산) 담당 |
+| 얼음 채우기 | 다 쓰면 누가 어디에 놓는지 미정. 지금은 사람이 정한 자리에 놓는다 | CafeOS |
+| 통신 방식 | OMX는 Zenoh(rmw_zenoh), 공용 저장소는 정하지 않음. RMW와 `ROS_DOMAIN_ID`가 같아야 한다 | CafeOS |
+| `BRING`을 OMX가 받을 때, `DECORATE` | 하지 않음(미지원으로 실패를 돌려줌) | CafeOS |
+
 ## OMX가 지금 쓰는 ROS 2 이름 (세트 이름 left 기준)
 
 | 이름 | 종류 | 내용 |
