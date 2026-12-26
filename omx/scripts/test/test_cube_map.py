@@ -582,14 +582,14 @@ class SeveralCubes(Bench):
                 self.assertEqual((code, link.published, out['placed']), (1, [], 0), text)
                 self.assertIn(f'{count}개 있어야 하는데 {len(places)}개', text)
         with self.assertRaises(SystemExit):
-            cm.parse_args(['pick', '--count', '4'])
+            cm.parse_args(['pick', '--count', '7'])
 
     def test_two_side_by_side_are_refused_with_what_to_move(self):
         self.with_cup()
         places = [(200, 45), (200, 90)]
         for start in (tr.FOLDED, self.store().clear['measured']):
             link = self.scene(self.standing(start=start), places)
-            code, _, text = self.cube('pick', '--count', '2', link=link)
+            code, _, text = self.cube('pick', '--count', '2', '--turn', '0', link=link)
             self.assertEqual((code, link.published), (1, []), text)
             self.assertIn('안전하게 집을 순서가 없습니다', text)
             self.assertRegex(text, r'사진 기준으로 .* [1-9] cm')
@@ -601,7 +601,7 @@ class SeveralCubes(Bench):
         clear = tr.replay_command(CLEAR, LIMITS)
         max_step = tr.sk.load_gate_values(SET, self.gate)[1]
         them = cm.Several(spots, arm_ik.fk(taught['above_cup']['command'])['tcp_mm'][:2],
-                          lambda p: cm.plan_pick(p, taught, self.store().clear, clear, LIMITS, max_step, CFG))
+                          lambda p, turn: cm.plan_pick(p, taught, self.store().clear, clear, LIMITS, max_step, CFG))
         a, b = ({'u': u, 'v': v, 'angle': 4.0, 'score': 1.0} for u, v in (pixel(200, 45), pixel(200, 90)))
         self.assertEqual(them.order([a, b]), ([], [a, b]))
         words = them.advice([a, b])
@@ -886,6 +886,179 @@ class SeveralPiles(Bench):
         finally:
             cm.run = cm_run
         self.assertEqual(json.loads(said[-1]), {'placed': 1})
+
+
+class Turned(Bench):
+    """pick --count with the hand turned 90 degrees where the open fingers would touch the next cube; six cubes; a part of them."""
+    WIDE = [(x, y) for x in (175, 220, 265) for y in (-60, 10, 80)]
+    SIX = [(258, 32), (231, -45), (201, -3), (240, 74), (189, 75), (186, -51)]
+    standing, sent_to, seen, arm_at, result = SeveralCubes.standing, SeveralCubes.sent_to, Stacked.seen, SeveralPiles.arm_at, SeveralPiles.result
+    NEAR = SeveralCubes.NEAR
+
+    def setUp(self):
+        super().setUp()
+        self.with_cup()
+        self.heap, self.link, self.before = {}, None, 0
+
+    def wide(self):
+        """Taught over more of the mat."""
+        store = self.store()
+        store.spots = {n: {**s, 'time': str(n)} for n, s in enumerate(taught_spots(np.random.default_rng(5), self.WIDE, 0.5), 1)}
+        store.write()
+
+    def test_the_turned_hand(self):
+        spots = taught_spots(np.random.default_rng(2))
+        fit = cm.Fit(spots, 'cart')
+        for x, y in ((185, 40), (210, 65), (225, 90)):
+            straight = fit.poses(pixel(x, y))
+            goal = arm_ik.fk(straight['grasp']['command'])['tcp_mm'][:2]
+            for degrees in (90, -90):
+                poses = fit.poses(pixel(x, y), degrees)
+                for name in cm.PHASES:
+                    a, b = straight[name], poses[name]
+                    np.testing.assert_allclose(arm_ik.fk(b['command'])['tcp_mm'][:2], goal, atol=0.01)
+                    self.assertAlmostEqual(cm.finger_low(a['command']), cm.finger_low(b['command']), delta=0.05)
+                    self.assertAlmostEqual(cm.turn(cm.hand_yaw(a['command']), cm.hand_yaw(b['command'])), 0.0, delta=0.1)
+                    self.assertAlmostEqual(math.degrees(b['command'][4] - a['command'][4]), degrees, delta=8.0)
+                    self.assertAlmostEqual(math.degrees(sum(b['measured'][1:4])), 90.0, delta=max(cm.TURN_TILT_DEG) + 0.01)
+                    np.testing.assert_allclose(np.subtract(b['measured'], b['command']), np.subtract(a['measured'], a['command']), atol=1e-9)
+                    t = arm_ik.model.frames(arm_ik._BASE_T, [b['measured']])[0]
+                    lows = [(t[k, 2] @ (cm._FINGER * (1, side, 1, 1)).T).min() * 1000 for k, side in ((6, 1), (7, -1))]
+                    self.assertLess(abs(lows[0] - lows[1]), 7.0)          # the open fingers stand level
+
+    def test_the_checks_of_the_other_joints_stay(self):
+        fit = cm.Fit(taught_spots(np.random.default_rng(2)), 'cart')
+        self.assertTrue(fit.poses(pixel(210, 65), 90))
+        fit.phase['grasp']['high'] = fit.phase['grasp']['high'] - (0, 0, 0, 0.6, 0)
+        with self.assertRaisesRegex(cm.CubeError, '돌린 자세: grasp: 계산한 joint4'):
+            fit.turned(cm.Fit(taught_spots(np.random.default_rng(2)), 'cart').poses(pixel(210, 65)), 90)
+        far = cm.Fit(taught_spots(np.random.default_rng(2), [(x, y) for x in (230, 260, 285) for y in (-30, 20, 70)], 0.0), 'cart')
+        far.poses(pixel(283, 20))
+        with self.assertRaisesRegex(cm.CubeError, '돌린 자세'):          # straight down does not reach that far
+            far.poses(pixel(283, 20), 90)
+
+    def test_one_cube_taken_turned(self):
+        for degrees in ('90', '-90'):
+            link = self.arm_at([(200, 60)], 1, start=tr.FOLDED)
+            code, out, text = self.cube('pick', '--turn', degrees, '--dry-run', link=link)
+            self.assertEqual((code, link.published), (0, []), text)
+            code, out, text = self.cube('pick', '--turn', degrees, link=link)
+            self.assertEqual((code, out['turn_deg'], out['cube']['turn']), (0, int(degrees), int(degrees)), text)
+            self.assertIn(f'집게 방향 {int(degrees):+d}°', text)
+            sent = {d['step']: d['sent_q'] for d in out['done']}
+            self.assertGreater(abs(sent['grasp'][4]), 1.0)
+            self.assertAlmostEqual(sent['곧게 올리기'][4], sent['grasp'][4], delta=0.1)          # joint 5 goes back above the cubes
+            self.assertLess(abs(sent['above_cup'][4]), 0.6)
+            self.assertAlmostEqual(tip(sent['곧게 올리기'][:5])[2] - tip(sent['grasp'][:5])[2], cm.TURNED_UP_MM, delta=2.0)
+            self.sent_to(out, (200, 60))
+        for bad in (['--turn', '45'], ['--piles', '1', '--turn', '90'], ['--stacked', '2', '--turn', '90'], ['--take', '1']):
+            with self.assertRaises(SystemExit):
+                cm.parse_args(['pick', *bad])
+
+    def test_side_by_side_needs_the_turn_and_the_taught_way_comes_first(self):
+        link = self.arm_at([(200, 45), (200, 90)], 1)
+        code, out, text = self.cube('pick', '--count', '2', link=link)
+        self.assertEqual((code, out['placed']), (0, 2), text)
+        self.assertEqual([abs(p['turn_deg']) for p in out['picks']], [90, 0], text)
+        self.assertRegex(text, r'순서: \(\d+, \d+\) 집게 [+-]90° → \(\d+, \d+\)\n')
+        self.assertEqual([abs(r['turn_deg']) for r in cm.records(out)], [90, 0])
+        link = self.arm_at([(185, 60), (241, 60)], 1)
+        code, out, text = self.cube('pick', '--count', '2', link=link)
+        self.assertEqual((code, [p['turn_deg'] for p in out['picks']]), (0, [0, 0]), text)
+
+    def test_six_in_three_parts(self):
+        self.wide()
+        link = self.arm_at(self.SIX, 1)
+        code, out, text = self.cube('pick', '--count', '6', '--dry-run', link=link)
+        self.assertEqual((code, link.published), (0, []), text)
+        self.assertEqual(text.count('통과: grasp'), 6, text)
+        heap = None
+        for args, left in ((('--count', '6', '--take', '2'), 4), (('--count', 'rest', '--take', '2'), 2), (('--count', 'rest'), 0)):
+            if heap is not None:
+                self.before += 2
+                link = self.arm_at(heap, 1)
+            code, out, text = self.cube('pick', *args, link=link)
+            self.assertEqual((code, out['placed'], sum(self.heap.values())), (0, 2, left), text)
+            r = self.result()
+            self.assertEqual((r['state'], r['asked'], r['placed'], r['left'], len(r['piles']), r['scattered'], r['resumable']),
+                             ('done', 2, 2, left, left, True, True))
+            heap = [p for p, n in self.heap.items() if n]
+        self.assertIn('남긴 큐브가 없습니다', self.cube('pick', '--count', 'rest', link=link)[2])
+
+    def test_the_rest_is_only_gone_on_with_as_it_was_left(self):
+        places = [(180, 45), (240, 50)]
+        link = self.arm_at(places, 1)
+        self.assertEqual(self.cube('pick', '--count', '2', '--take', '1', link=link)[0], 0)
+        (x, y), = [p for p, n in self.heap.items() if n]
+        self.before = 1
+        for moved, word in ((0, None), (9, '벗어나 보입니다')):
+            link = self.arm_at([(x, y + moved)], 1)
+            code, _, text = self.cube('pick', '--count', 'rest', '--dry-run', link=link)
+            self.assertEqual((code, link.published), (1 if word else 0, []), text)
+            self.assertIn(word or '검사 통과', text)
+        self.assertIn('--count 였습니다', self.cube('pick', '--piles', 'rest', link=link)[2])
+        code, _, text = self.cube('pick', '--count', 'rest', '--take', '2', link=link)
+        self.assertEqual((code, self.result()['resumable'], self.result()['left']), (1, True, 1), text)
+
+    def test_a_pushed_neighbour_stops(self):
+        link = self.arm_at([(180, 45), (240, 50)], 1)
+        base = link.frames.get
+        picture = [False]
+
+        def get(camera):
+            if dropped(link) and not picture[0]:
+                base(camera)                        # which one is gone
+                (p,), picture[0] = [p for p, n in self.heap.items() if n], True
+                self.heap[p], self.heap[(p[0] + 8, p[1])] = 0, 1
+            return base(camera)
+        link.frames.get = get
+        code, out, text = self.cube('pick', '--count', '2', link=link)
+        self.assertEqual((code, out['placed']), (1, 1), text)
+        self.assertIn('벗어나 보입니다', text)
+        self.assertFalse(self.result()['resumable'])
+
+    def test_the_wrist_camera_is_kept_off_the_cup(self):
+        """Turned to the side of the cup the camera stands out 70 mm; the capsules of the arm do not have it."""
+        store, taught = self.store(), tr.load_poses(self.taught, SET)
+        poses = cm.Fit(cm.usable_spots(store), 'cart').poses(pixel(215, 95))
+        args = taught, store.clear, tr.replay_command(CLEAR, LIMITS), LIMITS, tr.sk.load_gate_values(SET, self.gate)[1], CFG
+        self.assertTrue(cm.plan_pick(poses, *args))
+        old, cm._WRIST_CAMERA = cm._WRIST_CAMERA, cm._WRIST_CAMERA + (0, 0.08, -0.05, 0)
+        try:
+            with self.assertRaisesRegex(tr.sk.SkillError, '손목 카메라'):
+                cm.plan_pick(poses, *args)
+        finally:
+            cm._WRIST_CAMERA = old
+
+    def test_the_order_against_all_of_them(self):
+        """Made up distances: an order is found whenever there is one, and 90 only when 0 is not enough."""
+        them = cm.Several.__new__(cm.Several)
+        them.cup_xy, them.xy, them.turns = np.zeros(2), lambda uv: np.array(uv, float), cm.TURNS
+        them.one = lambda c: {}
+        cubes = [{'u': float(i), 'v': 0.0, 'angle': 0.0} for i in range(4)]
+        found = 0
+        for seed in range(60):
+            mm = np.random.default_rng(seed).uniform(0, 14, (3, 4, 4))
+            them.close = lambda a, b: (mm[cm.TURNS.index(a['turn']), int(a['u']), int(b['u'])], '')
+
+            def fits(order):
+                return all(max(min([mm[t, i, j] for j in order[k + 1:]], default=99) for t in range(3)) >= cm.BESIDE_MM for k, i in enumerate(order))
+            order, left = them.order(cubes)
+            self.assertEqual(not left, any(map(fits, itertools.permutations(range(4)))))
+            for k, c in enumerate(order):
+                rest = [i for i in range(4) if i not in [int(o['u']) for o in order[:k]]]
+                straight = [i for i in rest if min([mm[0, i, j] for j in rest if j != i], default=99) >= cm.BESIDE_MM]
+                self.assertEqual(c['turn'] == 0, bool(straight))
+            found += not left
+        self.assertTrue(5 < found < 55, found)
+
+    def test_six_cubes_close_together_are_all_found(self):
+        for gap in (40, 45):
+            places = [(60 + gap * i, 300 + gap * j) for i in range(3) for j in range(2)]
+            seen = sorted((c['u'], c['v']) for c in cm.find_cubes(with_cubes(*places)))
+            self.assertEqual(len(seen), 6)
+            for got, true in zip(seen, sorted(places)):
+                self.assertLess(math.dist(got, true), 2.0)
 
 
 if __name__ == '__main__':

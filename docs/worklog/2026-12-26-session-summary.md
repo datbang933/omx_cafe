@@ -11,6 +11,10 @@
 
 6. 16:48 **쌓아 둔 큐브 두 개를 위부터 집어 넣기 성공(2개 중 2개).** 누적 큐브 7개 중 7개. 큐브 무게 실측 30 g.
 
-**다음:** 더미 3개(큐브 6개) 모두 넣기, CafeOS 연결 노드(`docs/interfaces.md`) → 자리를 바꿔 10회 중 8회 → API 키(월요일) → Claude 연결(R8a).
+7. 저녁: CafeOS 연결 노드(`omx/cafeos/`)를 만들어 가짜 팔로 주문 1건을 끝까지 보냄. 팀 통신은 Fast DDS, `ROS_DOMAIN_ID` 67.
+8. 저녁: 흩어진 큐브 6개를 하나씩 집고, 막히면 집게를 90도 돌리는 코드. 가짜 팔 6/6, 실제 팔은 아직.
+9. 팀 저장소 `cafe-auto-delivery-ari`에 `pickup_omx/`와 `Docs/이대형/` 작업 기록을 올림.
+
+**다음(월요일):** `docs/HANDOFF.md` 3절 「월요일에 이어서 할 일」
 
 **주의:** `park`는 쓰지 않는다. 손으로 받치고 `./omx stop`. 가르친 자료는 이 PC의 `~/open_manipulator/docker/workspace/omx-data/taught/`에만 있다. top 카메라, 팔 받침, 컵 자리를 움직이면 다시 가르친다.
