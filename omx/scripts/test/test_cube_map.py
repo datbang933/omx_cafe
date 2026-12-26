@@ -2,6 +2,7 @@
 import json
 import math
 import os
+import re
 import sys
 import threading
 import unittest
@@ -202,8 +203,8 @@ class Fits(unittest.TestCase):
             fit.poses(pixel(210, 65))
 
 
-class Flow(Base):
-    """The commands, from teaching to picking."""
+class Bench(Base):
+    """A taught folder and a fake arm with a camera."""
 
     def setUp(self):
         super().setUp()
@@ -232,6 +233,16 @@ class Flow(Base):
         link = self.alone(start, cube)
         link.name, link.pubs = 'cube_map', (['cube_map'], ['policy_gate'])
         return give_camera(link, picture or (lambda: with_cubes(*places)))
+
+    def with_cup(self, picture=BARE):
+        """As fill, the taught cup under the hand of above_cup, and its picture with the last spot."""
+        self.fill()
+        self.teach({'above_cup': q_at(118, 200, 165, SHUT, 60), 'release': q_at(118, 200, 165, OPEN, 60)})
+        self.store().picture('spot_09.jpg', picture)
+
+
+class Flow(Bench):
+    """The commands, from teaching to picking."""
 
     def test_teach_a_spot_again_and_delete(self):
         q = {n: reach(210, 45, z, 80, 0.2) + [g] for n, z, g in
@@ -377,12 +388,6 @@ class Flow(Base):
         self.assertEqual(code, 2)
         self.assertIn('lift', text)
 
-    def with_cup(self, picture=BARE):
-        """As fill, the taught cup under the hand of above_cup, and its picture with the last spot."""
-        self.fill()
-        self.teach({'above_cup': q_at(118, 200, 165, SHUT, 60), 'release': q_at(118, 200, 165, OPEN, 60)})
-        self.store().picture('spot_09.jpg', picture)
-
     def test_the_cube_is_dropped_over_the_cup_with_the_arm_standing(self):
         self.with_cup()
         link = self.arm(pixel(200, 70), start=self.store().clear['measured'])
@@ -520,6 +525,146 @@ class Flow(Base):
             self.assertEqual(code, 0, text)
             self.assertIsNone(out['cup']['before_px'])
             self.assertIn('컵 자리를 확인하지 못했습니다', text)
+
+
+class SeveralCubes(Bench):
+    """pick --count: a new photo for each cube, what lies in the cup left out, never low over the others."""
+    NEAR, FAR = (185, 60), (241, 60)            # mm; the far one is 56 mm further from the arm
+
+    def scene(self, link, order, cup=lambda dropped: (0, 0), inside=True):
+        """The picture after so many releases: the cubes of order go into the cup one by one."""
+        def picture():
+            open_ = np.array([q[5] > CUBE + 0.05 and q[0] > 0.9 for q in link.published] or [False])     # joint 1: over the cup
+            dropped = int((open_[1:] & ~open_[:-1]).sum())
+            image = with_cubes(*[pixel(*c) for c in order[dropped:]], *([CUP] if dropped and inside else []))
+            return cup_moved(image, *cup(dropped)) if cup(dropped) != (0, 0) else image
+        return give_camera(link, picture)
+
+    def standing(self, **kw):
+        link = self.arm(pixel(*self.NEAR), start=kw.pop('start', self.store().clear['measured']), **kw)
+        return link
+
+    def sent_to(self, entry, place):
+        grasp = next(d for d in entry['done'] if d['step'] == 'grasp')['sent_q']
+        self.assertLess(math.dist(tip(grasp[:5])[:2], place), 6.0)
+
+    def test_two_cubes_one_after_the_other(self):
+        self.with_cup()
+        for start in (tr.FOLDED, None):
+            link = self.standing(**({'start': start} if start else {}))
+            self.scene(link, [self.NEAR, self.FAR])
+            code, out, text = self.cube('pick', '--count', '2', '--dry-run', link=link)
+            self.assertEqual((code, link.published), (0, []), text)
+            self.assertEqual(text.count('통과: grasp'), 2)
+            code, out, text = self.cube('pick', '--count', '2', link=link)
+            self.assertEqual(code, 0, text)
+            self.assertEqual(out['placed'], 2)
+            self.sent_to(out['picks'][0], self.NEAR)
+            self.sent_to(out['picks'][1], self.FAR)
+            self.assertIn('모두 넣었습니다', text)
+            lines = cm.records(out)
+            self.assertEqual([(r['cube_no'], r['ok'], r['set'], r['count']) for r in lines], [(1, True, SET, 2), (2, True, SET, 2)])
+            self.assertNotIn('picks', lines[1])
+
+    def test_the_wrong_number_is_refused_before_anything_moves(self):
+        self.with_cup()
+        for places, count in (([self.NEAR], '2'), ([self.NEAR, self.FAR], '3'), ([self.NEAR, self.FAR, (210, 100)], '2')):
+            for start in (tr.FOLDED, self.store().clear['measured']):
+                link = self.scene(self.standing(start=start), places)
+                code, out, text = self.cube('pick', '--count', count, link=link)
+                self.assertEqual((code, link.published, out['placed']), (1, [], 0), text)
+                self.assertIn(f'{count}개 있어야 하는데 {len(places)}개', text)
+        with self.assertRaises(SystemExit):
+            cm.parse_args(['pick', '--count', '4'])
+
+    def test_two_side_by_side_are_refused_with_what_to_move(self):
+        self.with_cup()
+        places = [(200, 45), (200, 90)]
+        for start in (tr.FOLDED, self.store().clear['measured']):
+            link = self.scene(self.standing(start=start), places)
+            code, _, text = self.cube('pick', '--count', '2', link=link)
+            self.assertEqual((code, link.published), (1, []), text)
+            self.assertIn('안전하게 집을 순서가 없습니다', text)
+            self.assertRegex(text, r'사진 기준으로 .* [1-9] cm')
+
+    def test_the_advice_can_be_followed(self):
+        self.with_cup()
+        spots = cm.usable_spots(self.store())
+        taught = tr.load_poses(self.taught, SET)
+        clear = tr.replay_command(CLEAR, LIMITS)
+        max_step = tr.sk.load_gate_values(SET, self.gate)[1]
+        them = cm.Several(spots, arm_ik.fk(taught['above_cup']['command'])['tcp_mm'][:2],
+                          lambda p: cm.plan_pick(p, taught, self.store().clear, clear, LIMITS, max_step, CFG))
+        a, b = ({'u': u, 'v': v, 'angle': 4.0, 'score': 1.0} for u, v in (pixel(200, 45), pixel(200, 90)))
+        self.assertEqual(them.order([a, b]), ([], [a, b]))
+        words = them.advice([a, b])
+        moved = [a, b]
+        for u, v, way in re.findall(r'\((\d+), (\d+)\) 큐브를 ([^;]*)', words):
+            i = min((0, 1), key=lambda k: math.dist((moved[k]['u'], moved[k]['v']), (int(u), int(v))))
+            step = {w: int(n) for w, n in re.findall(r'(오른쪽|왼쪽|아래|위)[^\d]*(\d+) cm', way)}
+            moved[i] = them.moved(moved[i], step.get('오른쪽', 0) - step.get('왼쪽', 0), step.get('아래', 0) - step.get('위', 0))
+        self.assertEqual(them.order(moved)[1], [], words)
+
+    def test_the_hand_is_measured_against_the_other_cube(self):
+        self.with_cup()
+        store, taught = self.store(), tr.load_poses(self.taught, SET)
+        spots = cm.usable_spots(store)
+        max_step = tr.sk.load_gate_values(SET, self.gate)[1]
+        poses = cm.Fit(spots, 'cart').poses(pixel(*self.NEAR))
+        legs = cm.plan_pick(poses, taught, store.clear, tr.replay_command(CLEAR, LIMITS), LIMITS, max_step, CFG)
+        mat = cm.Mat(spots)
+        x, y = arm_ik.fk(poses['grasp']['command'])['tcp_mm'][:2]
+        self.assertEqual(cm.beside_mm(legs, poses, (x, y + 40), mat)[0], 0.0)          # where the fingers open
+        self.assertGreater(cm.beside_mm(legs, poses, (x + 58, y), mat)[0], cm.BESIDE_MM)
+        self.assertGreater(cm.beside_mm(legs, poses, (x + 75, y), mat)[0], cm.beside_mm(legs, poses, (x + 58, y), mat)[0])
+        # A lift that goes out low over the other cube, with what is in the hand.
+        i = [p.cmd for p in legs].index('lift')
+        low = cm.one_leg('lift', legs[i].start, {'command': [*reach(260, y, 30, 82, legs[i].start[4]), -0.11],
+                                                 'measured': [0.0] * 6}, -0.11, None, LIMITS, max_step, CFG, 0.15)
+        self.assertEqual(cm.beside_mm([*legs[:i], low, *legs[i + 1:]], poses, (x + 58, y), mat), (0.0, 'lift'))
+
+    def test_a_pushed_cup_stops_before_the_second(self):
+        self.with_cup()
+        link = self.standing()
+        self.scene(link, [self.NEAR, self.FAR], cup=lambda dropped: (-10, 0) if dropped else (0, 0))
+        code, out, text = self.cube('pick', '--count', '2', link=link)
+        self.assertEqual((code, out['placed']), (1, 1), text)
+        self.assertIn('2개 중 1개를 넣고', text)
+        self.assertNotIn('done', out['picks'][1])
+        lines = cm.records(out)
+        self.assertEqual([r['ok'] for r in lines], [True, False])
+        self.assertIn('오른쪽 10 px', lines[1]['error']['detail'])
+        self.assertNotIn('error', lines[0])
+
+    def test_a_cup_that_is_gone_stops_before_the_second(self):
+        self.with_cup()
+        link = self.standing()
+        self.scene(link, [self.NEAR, self.FAR], cup=lambda dropped: (None, 0) if dropped else (0, 0), inside=False)
+        code, out, text = self.cube('pick', '--count', '2', link=link)
+        self.assertEqual((code, out['placed']), (1, 1), text)
+        self.assertIn('컵을 찾지 못했습니다', text)
+
+    def test_a_cube_beside_the_cup_stops(self):
+        self.with_cup()
+        link = self.standing()
+        self.scene(link, [self.NEAR, self.FAR, (230, 230)])                 # third: shows up only as a wrong count
+        code, out, text = self.cube('pick', '--count', '2', link=link)
+        self.assertEqual((code, link.published), (1, []), text)
+        link = self.standing()
+        give_camera(link, lambda: with_cubes(*[pixel(*c) for c in (
+            [self.NEAR, self.FAR] if len(link.published) < 1000 else [self.FAR, (230, 230)])]))      # dropped outside
+        code, out, text = self.cube('pick', '--count', '2', link=link)
+        self.assertEqual((code, out['placed'], len(out['picks'])), (1, 0, 1), text)
+        self.assertIn('1개 있어야 하는데 2개', text)
+
+    def test_nothing_in_the_gripper_stops_without_a_retry(self):
+        self.with_cup()
+        link = self.standing(cube=False)
+        self.scene(link, [self.NEAR, self.FAR])
+        code, out, text = self.cube('pick', '--count', '2', link=link)
+        self.assertEqual((code, out['placed'], out['failed_step']), (1, 0, 'grasp'), text)
+        self.assertIn('2개 중 0개', text)
+        self.assertEqual([(r['cube_no'], r['ok'], r['failed_step']) for r in cm.records(out)], [(1, False, 'grasp')])
 
 
 if __name__ == '__main__':

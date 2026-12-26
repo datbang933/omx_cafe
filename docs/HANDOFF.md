@@ -42,7 +42,7 @@
 - **방향 바뀜(2026-12-21):** π0.5는 T1에서 멈춤(PaliGemma 접근 대기). **지금은 RUA 방식**: 고수준 Claude(판단·계획, Claude API) + 저수준 팔 관절·그리퍼(`./omx skill`). 계획 `docs/plan/2026-12-21-rua-pick-place.md`. R1(역기구학 `arm_ik.py`), R2(`./omx skill`), A0(에이전트 실행부 `omx/agent/`, 가짜 Claude로만 시험) 완료. 큐브 23 mm·100 g, 컵 입구 90 mm·높이 135 mm. Claude가 팔을 움직일 때 시도마다 묻지 않기로 사용자 결정.
 - **세션 정리(2026-12-21, 다른 PC에서 이어 갈 때 먼저 읽기):** `docs/worklog/2026-12-21-session-summary.md`. 집 PC(OMX 없음)에서는 팔 명령 없이 에이전트·프롬프트·시험만.
 - **팔 끄기(2026-12-26부터):** 손으로 받치고 `./omx stop`(`park`는 고칠 때까지 쓰지 않는다). 낮은 자세에서 바로 끄면 그리퍼가 작업대에 처박힌다. 작업 면(카펫)은 베이스 기준 **z = 0**(2026-12-26 정정: 13 mm 판은 모델에 이미 들어 있다. 옛 −13은 잘못).
-- **지금 (2026-12-26 15시대, 아래 목록보다 새 내용):** R4b 실제 집기 **3/3 성공**. top 카메라로 큐브를 찾아 컵에 넣는다(`./omx cube teach`, `fit`, `pick`; `omx/README.md` 「큐브 찾아 집기」). 관절 값으로 계산한 손끝은 실제보다 11~17 mm 이상 높아 리더 시범으로 맞췄다. top 카메라, 팔 받침, 컵 자리를 움직이면 다시 가르친다. **`park`는 쓰지 않는다**(joint4가 약 1.88 rad에서 걸림): 손으로 받치고 `./omx stop`. 컵 밀림은 고침(1 mm). 남은 일: 자리를 바꿔 10회(지금 3/3) → 큐브 두 개 → API 키 → R8a.
+- **지금 (2026-12-26 15시대, 아래 목록보다 새 내용):** R4b 실제 집기 **큐브 5/5 성공**(두 개 연속 포함, 놓는 법 `docs/cube-layout.md`). top 카메라로 큐브를 찾아 컵에 넣는다(`./omx cube teach`, `fit`, `pick`; `omx/README.md` 「큐브 찾아 집기」). 관절 값으로 계산한 손끝은 실제보다 11~17 mm 이상 높아 리더 시범으로 맞췄다. top 카메라, 팔 받침, 컵 자리를 움직이면 다시 가르친다. **`park`는 쓰지 않는다**(joint4가 약 1.88 rad에서 걸림): 손으로 받치고 `./omx stop`. 컵 밀림은 고침(1 mm). 남은 일: 자리를 바꿔 10개(지금 5/5) → API 키 → R8a.
 - **다음 세션 (2026-12-26 토요일, 사용자가 이 노트북을 다시 씀) 할 일.** 사용자가 "이어서 진행해줘"라고 하면:
   1. (bring-up 4단계는 2026-12-21 완료.)
   2. API 키: mrod 조직 가입 승인 대기(사용자가 console.anthropic.com에 로그인해 대시보드가 보이면 승인됨). 키는 `~/.config/cafe-anthropic/api_key`(600), 넣는 명령은 `omx/agent/README.md`. 키 생기면 팔 없이 `--skill-dry-run`으로 첫 호출 1회.
@@ -99,163 +99,167 @@
 
 이전 기록: `docs/worklog/` (날짜별, 오래된 블록부터 옮김)
 
-### 2026-12-26 16:04 프롬프트
+### 2026-12-26 16:21 프롬프트
 
 ```text
-리더 쪽 3, 높이 4
+놨어 확인하고 컵에 넣어봐
 ```
 
-### 2026-12-26 16:04 작업
+### 2026-12-26 16:21 작업
 
-````markdown
-정확히 이해했습니다. **놓는 자리를 팔로워 쪽으로 2 cm 옮기겠습니다.** 손목(ID 14)이 걸리지 않는 높이로 맞추고 있습니다.
+```markdown
+두 큐브를 앞뒤로 놓으신 건 맞는데, **둘 다 팔에 너무 가깝습니다.** 가까운 큐브는 집게에 가려서 카메라에 안 보입니다. 팔은 아직 움직이지 않았고, 컵 자리는 좋습니다.
 
-3 cm가 아니라 2 cm로 하는 이유는, 사진으로 어림한 값은 그보다 덜 치우쳤다고 나오기 때문입니다. 둘 사이로 잡으면 어느 쪽이 맞더라도 컵 안에 들어갑니다. 한 번 해 보고 남은 만큼 더 맞추겠습니다.
+**두 큐브를 모두 팔에서 멀어지는 쪽으로 8 cm** 옮겨 주세요. 좌우 위치와 큐브끼리의 방향은 지금 그대로 두면 됩니다.
 
-지금 두 가지가 동시에 진행 중입니다.
-- 놓는 자리 보정
-- 큐브 두 개를 차례로 넣는 프로그램
+쉽게 하시려면 이렇게 하세요.
+1. **먼 쪽 큐브**를 먼저 8 cm 더 멀리 옮깁니다.
+2. **가까운 큐브**를, 먼 쪽 큐브에서 팔 쪽으로 **6~7 cm** 떨어진 곳에 놓습니다.
 
-**하실 일은 없습니다.** 팔이 오래 버티고 있으니, 기다리는 동안 팔로워를 손으로 받치고 꺼 두시면 좋겠습니다.
-```bash
-cd ~/cafe/omx && ./omx stop
+손을 치우고 **"놨어"**라고 해 주시면, 검사하고 통과하면 바로 두 개를 넣겠습니다.
 ```
-컵 속 큐브는 꺼내 두시고, 큐브 두 개를 준비해 주세요. 다 되면 놓을 자리와 켜는 방법을 알려 드리겠습니다.
-````
 
 변경 파일 (`git status --short`)
 
 ```text
+ M ../docs/HANDOFF.md
+ M ../docs/plan/2026-12-21-rua-pick-place.md
+ M ../docs/worklog/2026-12-26.md
  M README.md
- M docs/HANDOFF.md
- M docs/ROADMAP.md
- M docs/plan/2026-12-21-rua-pick-place.md
- M docs/worklog/2026-12-21.md
- M omx/README.md
- M omx/agent/README.md
- M omx/agent/agent_config.py
- M omx/agent/prompts/common.md
- M omx/agent/prompts/planner.md
- M omx/agent/prompts/single.md
- M omx/agent/rua_agent.py
- M omx/agent/skill_tools.py
- M omx/agent/test/test_agent.py
- M omx/configs/agent.example.yaml
- M omx/configs/dual_arm.example.yaml
- M omx/configs/dual_arm.yaml
- M omx/configs/skill.example.yaml
- M omx/configs/skill.yaml
- M omx/omx
- M omx/scripts/arm_skill.py
- M omx/scripts/camera.py
- M omx/scripts/policy_gate.py
- M omx/scripts/test/test_arm_skill.py
- M omx/scripts/test/test_arm_skill_park.py
- M omx/scripts/test/test_camera.py
-?? docs/worklog/2026-12-26.md
-?? omx/scripts/cube_map.py
-?? omx/scripts/teach_replay.py
-?? omx/scripts/test/data/
-?? omx/scripts/test/test_arm_skill_r2c.py
-?? omx/scripts/test/test_arm_skill_r2e.py
-?? omx/scripts/test/test_cube_map.py
-?? omx/scripts/test/test_policy_gate_resume.py
-?? omx/scripts/test/test_teach_replay.py
+ M omx
+ M scripts/cube_map.py
+ M scripts/test/test_cube_map.py
 ```
 
-### 2026-12-26 16:05 에이전트 보고
+### 2026-12-26 16:22 프롬프트
+
+```text
+1번으로만 옮겨서 놨어
+```
+
+### 2026-12-26 16:22 작업
 
 ```markdown
-`pick.above_cup_offset_mm`를 [15, 0, 10]에서 **[15, -20, 10]**(길이 26.9 mm)으로 바꿨습니다. 첫 후보가 검사를 모두 통과해 z는 낮추지 않았습니다. 호스트 계산만 했고 실제 팔로는 확인하지 않았습니다.
+**먼 쪽 큐브는 좋습니다. 그대로 두세요.** 이제 하나만 더 옮기시면 됩니다.
 
-**경로 계산**
+팔 바로 앞에 남아 있는 **가까운 큐브**가 아직 집게에 가려 안 보입니다. 이 큐브를 **팔에서 멀어지는 쪽으로 7 cm** 옮겨 주세요. 방금 옮긴 큐브에서 **팔 쪽으로 6 cm** 떨어진 자리입니다.
 
-가르친 6곳, 접은 자리에서 대기 자세로 가는 길, 큐브 (142,282)와 (140,257)의 전체 경로가 통과합니다. 검사 기준은 바꾸지 않았습니다.
+손을 치우고 **"놨어"**라고 해 주시면, 검사 후 바로 시작합니다.
+```
 
-| | 전 [15, 0, 10] | 지금 [15, -20, 10] |
+변경 파일 (`git status --short`)
+
+```text
+ M ../docs/HANDOFF.md
+ M ../docs/plan/2026-12-21-rua-pick-place.md
+ M ../docs/worklog/2026-12-26.md
+ M README.md
+ M omx
+ M scripts/cube_map.py
+ M scripts/test/test_cube_map.py
+```
+
+### 2026-12-26 16:23 프롬프트
+
+```text
+놨어
+```
+
+### 2026-12-26 16:23 작업
+
+```markdown
+거의 다 됐습니다. 두 큐브가 다 보이는데, 집게가 옆 큐브를 스칠 만큼 가까워서 멈췄습니다.
+
+**먼 쪽 큐브만** 이렇게 옮겨 주세요.
+- **컵 반대쪽으로 2 cm**
+- **팔에서 멀어지는 쪽으로 1 cm**
+
+가까운 쪽 큐브는 그대로 두세요. 손을 치우고 **"놨어"**라고 해 주시면, 검사 후 바로 시작합니다.
+
+조금씩 여러 번 옮기시게 해서 죄송합니다. 이 자리가 맞으면 테이프로 표시해 두시면 다음부터는 바로 됩니다.
+```
+
+변경 파일 (`git status --short`)
+
+```text
+ M ../docs/HANDOFF.md
+ M ../docs/plan/2026-12-21-rua-pick-place.md
+ M ../docs/worklog/2026-12-26.md
+ M README.md
+ M omx
+ M scripts/cube_map.py
+ M scripts/test/test_cube_map.py
+```
+
+### 2026-12-26 16:23 프롬프트
+
+```text
+놨어
+```
+
+### 2026-12-26 16:23 작업
+
+```markdown
+곧 가까운 큐브부터 집습니다. 첫 번째를 넣고 돌아온 뒤 **잠깐 멈추는 것은 사진을 다시 찍는 것**이니 그대로 두세요.
+
+놓는 순간 **집게가 컵 가운데에 있는지**만 봐 주세요. 이상하면 12 V를 뽑으시면 됩니다.
+```
+
+변경 파일 (`git status --short`)
+
+```text
+ M ../docs/HANDOFF.md
+ M ../docs/plan/2026-12-21-rua-pick-place.md
+ M ../docs/worklog/2026-12-26.md
+ M README.md
+ M omx
+ M scripts/cube_map.py
+ M scripts/test/test_cube_map.py
+```
+
+### 2026-12-26 16:26 프롬프트
+
+```text
+둘 다 컵에 들어갔어. 큐브를 어떻게 배치해야 하는지 그것 까지 정리해서 커밋 푸시 해줘.
+```
+
+### 2026-12-26 16:26 에이전트 보고
+
+```markdown
+**결과: 큐브 두 개 모두 컵에 들어갔습니다.** `./omx cube pick --count 2 --set left`를 한 번 실행했고 종료 코드는 0입니다. 실패한 구간이나 재시도는 없었습니다. 첫 사진부터 마지막 사진까지 약 1분 43초 걸렸습니다. 팔은 대기 자세에서 힘을 준 채 멈춰 있습니다.
+
+| | 큐브 1 (150,241) | 큐브 2 (119,312) |
 |---|---|---|
-| joint4 명령 (상한 1.85) | 1.8500 | 1.8499 |
-| 손 기울기 | -3.3° | -2.0° |
-| 컵 검사 여유 | 2.6 mm | 2.2 mm |
+| 성공 | 예 | 예 |
+| 쥠 (`gripper_empty`, grasp·lift·above_cup) | 모두 false | 모두 false |
+| 쥔 뒤 그리퍼 위치 (명령 −0.11 rad) | 0.058 → 0.048 rad | 0.060 rad 유지 |
+| 도착 최대 오차 | joint3 +0.023 rad | joint3 +0.024 rad |
+| 컵 밀림 | 왼쪽 1, 위 1 px (약 1 mm) | 아래 1 px (약 1 mm) |
 
-- joint4는 전과 같이 상한에 붙어 있습니다.
-- z를 낮추면 컵 검사 여유가 늘어납니다. z 5면 5.2 mm이고, z 0이면 8.6 mm에 above_cup의 joint4가 1.817입니다. 큐브를 더 낮은 데서 놓고 싶을 때 쓸 수 있습니다.
+- 큐브 1을 집을 때 큐브 2와의 최소 거리는 계산값으로 19 mm(lift)였습니다. 큐브 1을 넣은 뒤 큐브 2의 인식 위치는 (119,311)에서 (119,312)로, 사실상 그대로였습니다.
 
-**0.10 rad 벌릴 때 손가락** (3회째 실제 도착 자세를 같은 만큼 옮겨 계산, 컵 가운데 x 161~169)
-- **y 120~150:** 손가락의 먼 끝이 컵 가운데에서 24~42 mm로, 입구 반지름 45 mm 안입니다.
-- **y 155:** 44~46 mm입니다. 가장 나쁜 (169,155)에서 1 mm 넘습니다.
-- **높이:** 손가락 최저 높이는 모델로 177 mm이고 3회째는 176 mm였습니다. 사용자가 본 "입구보다 약 4 cm 위"가 맞다면 이번에도 입구 위라 컵에 닿지 않습니다.
+**컵 안 위치** (위 사진 기준. 컵 바닥 중심을 약 (301,196)으로 눈으로 잡은 어림값이고, 1 px은 약 1 mm)
+- 큐브 1을 넣은 직후: 약 (305,196). 가운데에서 오른쪽으로 약 4 px이라 거의 가운데입니다.
+- 두 개를 넣은 뒤: 하나는 (311,191)로 오른쪽 10·위 5 px, 다른 하나는 (288,205)로 왼쪽 13·아래 9 px입니다. 둘 다 컵 안 바닥 쪽에 나란히 있습니다.
+- 큐브 1이 있던 자리에서 둘로 갈라졌으니 큐브 2가 큐브 1을 밀어낸 것으로 보입니다. 어느 쪽이 큐브 2인지는 사진으로 구분되지 않아, 큐브 2가 떨어진 지점은 모릅니다.
 
-**큐브가 들어갈 여유**
-- 집는 점에서 컵 가운데까지는, 사용자가 본 값(y 약 122)이 맞으면 약 6~15 mm입니다.
-- 사진 어림 중 가장 먼 (169,155)가 맞으면 26 mm입니다. 여기에 큐브 모서리 16 mm를 더하면 42 mm로, 가정한 컵 안쪽 반지름 약 42 mm와 같아 여유가 없습니다.
-- 다음 집기에서는 집게가 컵 가운데에서 어느 쪽으로 얼마나 벗어났는지 다시 봐 주세요.
+**모니터** (07:23:50~07:25:49 UTC, 1초 간격이라 짧은 피크는 놓칠 수 있음)
+- 최고 온도: joint2 43 °C (joint1 42, joint3 40, 그리퍼 31, joint4 26)
+- joint4 전류: −36~+16 mA
+- 최대 부하: joint2 −48.9 %, joint3 −31.3 %. 그리퍼 전류는 최대 −439 mA입니다.
+- 하드웨어 오류 0, 통신 실패 0. 최저 전압은 joint1~3 11.1 V, joint4~그리퍼 5.5 V입니다.
 
-**시험:** `scripts/test` 307 passed, 2 skipped. 이 값에 기대는 시험은 없었습니다.
+**확인하지 못한 것:** `./omx skill look`은 한 번 실행했고 top·wrist 사진이 저장됐지만, 화면 출력이 나오지 않아 종료 코드는 모릅니다. 같은 호출에 묶은 다른 명령의 출력도 일부 빠졌습니다. 원인은 모르고, 1회 지시라 다시 실행하지 않았습니다. wrist 사진은 열어 보지 않았습니다.
 
-**합칠 때 주의:** `cube pick --count` 작업의 scratch 복사본(`/tmp/claude-1000/s/559225931169/scratchpad/two`)은 이 변경 전에 만든 것입니다. 거기의 `skill.yaml`을 통째로 덮어쓰면 값이 [15, 0, 10]으로 돌아갑니다. 합친 뒤 이 줄을 확인하세요. 단계 문서도 끝에 절을 하나 붙였으니 마찬가지입니다.
+**사진**
+- 최종 top: /home/st/open_manipulator/docker/workspace/omx-data/look/20261226-072542-393_top.jpg
+- 최종 wrist: /home/st/open_manipulator/docker/workspace/omx-data/look/20261226-072542-393_wrist.jpg
+- 큐브 1 전/후: /home/st/open_manipulator/docker/workspace/omx-data/taught/left.cube/pick_20261226-072355.jpg, /home/st/open_manipulator/docker/workspace/omx-data/taught/left.cube/pick_20261226-072355_after.jpg
+- 큐브 2 전/후: /home/st/open_manipulator/docker/workspace/omx-data/taught/left.cube/pick_20261226-072450.jpg, /home/st/open_manipulator/docker/workspace/omx-data/taught/left.cube/pick_20261226-072450_after.jpg
 
-팔 명령, 컨테이너 복사, 가르친 자료 수정, 커밋은 하지 않았습니다.
+**기록**
+- /home/st/open_manipulator/docker/workspace/omx-data/taught/left.pick.jsonl (마지막 두 줄)
+- /home/st/open_manipulator/docker/workspace/omx-data/monitor/2026-12-26T06-52-53.042969+00-00.csv
 
-바꾼 파일:
-- `/home/st/cafe/omx/configs/skill.yaml` (90행 값과 주석)
-- `/home/st/cafe/docs/plan/2026-12-21-rua-pick-place.md` (끝에 짧은 절)
-
-계산 스크립트: `/tmp/claude-1000/s/559225931169/scratchpad/off.py`
-```
-
-### 2026-12-26 16:05 작업
-
-```markdown
-놓는 자리 보정은 끝났습니다. 팔로워 쪽으로 2 cm 옮겼고, 경로 검사도 모두 통과했습니다.
-
-두 개 넣기 프로그램은 아직 만드는 중입니다. 다 되면 바로 알려 드리겠습니다.
-
-그때까지는 하실 일이 없습니다.
-```
-
-변경 파일 (`git status --short`)
-
-```text
- M README.md
- M docs/HANDOFF.md
- M docs/ROADMAP.md
- M docs/plan/2026-12-21-rua-pick-place.md
- M docs/worklog/2026-12-21.md
- M omx/README.md
- M omx/agent/README.md
- M omx/agent/agent_config.py
- M omx/agent/prompts/common.md
- M omx/agent/prompts/planner.md
- M omx/agent/prompts/single.md
- M omx/agent/rua_agent.py
- M omx/agent/skill_tools.py
- M omx/agent/test/test_agent.py
- M omx/configs/agent.example.yaml
- M omx/configs/dual_arm.example.yaml
- M omx/configs/dual_arm.yaml
- M omx/configs/skill.example.yaml
- M omx/configs/skill.yaml
- M omx/omx
- M omx/scripts/arm_skill.py
- M omx/scripts/camera.py
- M omx/scripts/policy_gate.py
- M omx/scripts/test/test_arm_skill.py
- M omx/scripts/test/test_arm_skill_park.py
- M omx/scripts/test/test_camera.py
-?? docs/worklog/2026-12-26.md
-?? omx/scripts/cube_map.py
-?? omx/scripts/teach_replay.py
-?? omx/scripts/test/data/
-?? omx/scripts/test/test_arm_skill_r2c.py
-?? omx/scripts/test/test_arm_skill_r2e.py
-?? omx/scripts/test/test_cube_map.py
-?? omx/scripts/test/test_policy_gate_resume.py
-?? omx/scripts/test/test_teach_replay.py
-```
-
-### 2026-12-26 16:06 프롬프트
-
-```text
-지금 잘 되니까 일단 git commit과 푸시하고  그리고 작업일지 갱신도 계속하는 거지?
+다른 팔 명령, 프로젝트 파일 수정, 커밋은 하지 않았습니다.
 ```

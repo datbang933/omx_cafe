@@ -38,7 +38,7 @@ usage() {
                    팔을 움직이는 명령은 ./omx start <세트> --no-leader 로 켠 뒤에만 된다. --dry-run 은 보내지 않고 검사만
   teach [이름]     리더로 가르친 자세 저장 (리더와 함께 켠 뒤, 읽기만). 이름을 생략하면 순서대로 안내한다
   cube <teach|fit|pick>  큐브 자리를 카메라로 찾아 집기. teach [번호] 자리마다 사진·자세 저장(리더와 함께, 읽기만),
-                   fit 맞춤 오차, pick [--dry-run] 찾아 집어 컵에 넣기 (--no-leader 로 켠 뒤. 팔이 움직인다)
+                   fit 맞춤 오차, pick [--dry-run] [--count N] 찾아 집어 컵에 넣기, N개까지 차례로 (--no-leader 로 켠 뒤. 팔이 움직인다)
   replay [옵션]    가르친 자세를 팔로워 혼자 재생 (./omx start <세트> --no-leader --no-ui 로 켠 뒤. 팔이 움직인다)
                    --dry-run (검사만)  --speed <rad/s>  --from <이름> --to <이름>
   cameras          팔 없이 Zenoh와 카메라만 켠다 (카메라 위치 맞추기). 끌 때는 ./omx stop
@@ -773,7 +773,7 @@ cmd_taught() {   # teach|replay, arguments
 # Cube in the top camera -> arm poses (scripts/cube_map.py, docs/plan R4b). Files next to the taught poses.
 cmd_cube() {   # teach|fit|pick, arguments
     local cmd="${1:-}" arg dry=0 offline=0 env tty="" extra="" log="$RUN/cube_map.log" before
-    case "$cmd" in teach|fit|pick) shift ;; *) die "사용법: ./omx cube <teach [번호] [--delete 번호|all] | fit | pick [--dry-run] [--speed rad/s]>" ;; esac
+    case "$cmd" in teach|fit|pick) shift ;; *) die "사용법: ./omx cube <teach [번호] [--delete 번호|all] | fit | pick [--count N] [--dry-run] [--speed rad/s]>" ;; esac
     [ "$cmd" = fit ] && offline=1
     for arg in "$@"; do
         [ "$arg" = --dry-run ] && dry=1
